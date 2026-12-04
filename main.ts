@@ -67,6 +67,14 @@ class Puzzle {
     this.rowMarg = new Float64Array(this.N).fill(0.5);
     this.colMarg = new Float64Array(this.N).fill(0.5);
     this.work = 0;
+    this.dpCache = new Map();
+    this.costCache = new Map();
+    let _zs = 987654321;
+    const _lcg = () => { _zs = (_zs * 1103515245 + 12345) & 0x7fffffff; return _zs; };
+    this.zc1 = new Uint32Array(maxL * 3); this.zc2 = new Uint32Array(maxL * 3);
+    for (let i = 0; i < maxL * 3; i++) { this.zc1[i] = (_lcg() * 65536 + _lcg()) >>> 0; this.zc2[i] = (_lcg() * 65536 + _lcg()) >>> 0; }
+    this.zk1 = new Uint32Array(maxL * 4); this.zk2 = new Uint32Array(maxL * 4);
+    for (let i = 0; i < maxL * 4; i++) { this.zk1[i] = (_lcg() * 65536 + _lcg()) >>> 0; this.zk2[i] = (_lcg() * 65536 + _lcg()) >>> 0; }
     this.queue = new Int32Array(this.nLines * 2);
     this.inq = new Uint8Array(this.nLines);
   }
@@ -78,8 +86,21 @@ class Puzzle {
   cellIndex(li, p) { return li < this.H ? li * this.W + p : p * this.W + (li - this.H); }
   // DP over this.cells[0..L). Sets marg[]/forced[]. Counts>0 gives exact feasibility.
   // Active-state lists: only forward-reachable states are iterated.
-  solveDP(line, L) {
+  solveDP(line, L, li = -1) {
     const { S, nextF, nextE, accept } = line;
+    let cacheKey = null;
+    if (li >= 0) {
+      let h1 = 0, h2 = 0;
+      for (let pp = 0; pp < L; pp++) { const idx = pp * 3 + this.cells[pp]; h1 ^= this.zc1[idx]; h2 ^= this.zc2[idx]; }
+      cacheKey = li + ':' + h1 + ':' + h2;
+      const hit = this.dpCache.get(cacheKey);
+      if (hit) {
+        this.work += L * 3;
+        if (!hit.ok) return { ok: false, log: -1e18 };
+        this.marg.set(hit.marg); this.forced.set(hit.forced);
+        return { ok: true, log: hit.log };
+      }
+    }
     const F = this.F, B = this.B, cells = this.cells;
     const active = this.active, activeCnt = this.activeCnt, stamp = this.stamp, actStamp = this.actStamp;
     this.work += (L + 1) * S;
@@ -99,12 +120,12 @@ class Puzzle {
         if (canE) { const t = nextE[s]; if (t >= 0) { if (stamp[t] !== gen) { stamp[t] = gen; active[fn + nc++] = t; F[fn + t] = v; actStamp[fn + t] = dpGen; } else F[fn + t] += v; } }
       }
       activeCnt[p + 1] = nc;
-      if (nc === 0) return { ok: false, log: -1e18 };
+      if (nc === 0) { if (cacheKey) { if (this.dpCache.size > 300000) this.dpCache.clear(); this.dpCache.set(cacheKey, { ok: false }); } return { ok: false, log: -1e18 }; }
     }
     const fL = L * S;
     let total = 0;
     for (const a of accept) if (actStamp[fL + a] === dpGen) total += F[fL + a];
-    if (!(total > 0)) return { ok: false, log: -1e18 };
+    if (!(total > 0)) { if (cacheKey) { if (this.dpCache.size > 300000) this.dpCache.clear(); this.dpCache.set(cacheKey, { ok: false }); } return { ok: false, log: -1e18 }; }
     for (let ai = 0; ai < activeCnt[L]; ai++) B[fL + active[fL + ai]] = 0;
     for (const a of accept) B[fL + a] = 1;
     for (let p = L - 1; p >= 0; p--) {
@@ -138,7 +159,9 @@ class Puzzle {
       marg[p] = fc / total;
       forced[p] = !fFeas ? 2 : (!eFeas ? 1 : 0);
     }
-    return { ok: true, log: Math.log(total) };
+    const _log = Math.log(total);
+    if (cacheKey) { if (this.dpCache.size > 300000) this.dpCache.clear(); this.dpCache.set(cacheKey, { ok: true, log: _log, marg: this.marg.slice(0, L), forced: this.forced.slice(0, L) }); }
+    return { ok: true, log: _log };
   }
   blockStarts(line, L) {
     const { b, k, off, S } = line;
@@ -168,7 +191,7 @@ class Puzzle {
       solves++;
       const li = q[qh++]; inq[li] = 0;
       const L = this.extract(grid, li);
-      const r = this.solveDP(this.lines[li], L);
+      const r = this.solveDP(this.lines[li], L, li);
       if (!r.ok) { this.badLine = li; while (qh < qt) inq[q[qh++]] = 0; return 0; }
       this.lineLog[li] = r.log;
       const isRow = li < H;
@@ -466,7 +489,7 @@ function blockProbe(P, grid, budget, maxLines, trialCap) {
 
 // ---------- belief propagation ----------
 function sigmoid(x) { return x >= 0 ? 1 / (1 + Math.exp(-x)) : Math.exp(x) / (1 + Math.exp(x)); }
-function beliefProp(P, grid, budget, maxRounds, reinf = 0, reinfStart = 30, initMsgs = null) {
+function beliefProp(P, grid, budget, maxRounds, reinf = 0, reinfStart = 30, initMsgs = null, damp = 0.5) {
   const { W, H, N } = P;
   const rowMsg = initMsgs ? initMsgs.rowMsg.slice() : new Float64Array(N);
   const colMsg = initMsgs ? initMsgs.colMsg.slice() : new Float64Array(N);
@@ -474,7 +497,7 @@ function beliefProp(P, grid, budget, maxRounds, reinf = 0, reinfStart = 30, init
     if (grid[i] === 1) { rowMsg[i] = 12.5; colMsg[i] = 12.5; }
     else if (grid[i] === 2) { rowMsg[i] = -12.5; colMsg[i] = -12.5; }
   }
-  const DAMP = 0.5;
+  const DAMP = damp;
   let truncated = false;
   for (let round = 0; round < maxRounds; round++) {
     if (P.work > budget) { truncated = true; break; }
@@ -540,7 +563,15 @@ function beliefProp(P, grid, budget, maxRounds, reinf = 0, reinfStart = 30, init
 function lineCostOf(P, A, lockedGrid, li) {
   const L = P.extract(A, li);
   for (let p = 0; p < L; p++) P.locked[p] = lockedGrid[P.cellIndex(li, p)] !== 0 ? 1 : 0;
-  return P.minCost(P.lines[li], L);
+  let h1 = 0, h2 = 0;
+  for (let p = 0; p < L; p++) { const idx = p * 4 + (P.cells[p] === 1 ? 0 : 1) + (P.locked[p] ? 2 : 0); h1 ^= P.zk1[idx]; h2 ^= P.zk2[idx]; }
+  const key = li + ':' + h1 + ':' + h2;
+  const hit = P.costCache.get(key);
+  if (hit !== undefined) { P.work += L * 3; return hit; }
+  const c = P.minCost(P.lines[li], L);
+  if (P.costCache.size > 400000) P.costCache.clear();
+  P.costCache.set(key, c);
+  return c;
 }
 // Optimal completion of a line under min-flips (DP traceback); returns Int8Array of values.
 function lineRepair(P, A, grid, li) {
@@ -659,7 +690,7 @@ function localSearch(P, grid, beliefs, budget, seed, tempScale = 1) {
         else for (const gi of flips) A[gi] = A[gi] === 1 ? 2 : 1;
       }
       if (E < bestE) { bestE = E; bestA = A.slice(); sinceImprove = 0; }
-      if (sinceImprove > 2500) {
+      if (sinceImprove > 1600) {
         restarts++;
         if (restarts % 3 === 0) { initA(0.04); }
         else if (restarts % 3 === 1) { A.set(bestA); perturbViolated(8 + ((rnd() * 8) | 0)); }
@@ -719,7 +750,7 @@ function localSearch(P, grid, beliefs, budget, seed, tempScale = 1) {
       lastFlip[bestCell] = iter;
     }
     if (E < bestE) { bestE = E; bestA = A.slice(); sinceImprove = 0; }
-    if (sinceImprove > 2500) {
+    if (sinceImprove > 1600) {
       restarts++;
       if (restarts % 3 === 0) { initA(0.04); }
       else if (restarts % 3 === 1) { A.set(bestA); perturbViolated(8 + ((rnd() * 10) | 0)); }
@@ -783,7 +814,13 @@ function lsComplete(P, grid, beliefs, budget, seed) {
   initHash();
   const costCache = new Map();
   const costOf = (li) => { const key = li + ':' + lineHash[li]; let c = costCache.get(key); if (c === undefined) { c = lineCostOf(P, A, grid, li); costCache.set(key, c); } return c; };
-  const flip = (i) => { A[i] = A[i] === 1 ? 2 : 1; lineHash[(i / W) | 0] ^= (z1[i] ^ z2[i]); lineHash[H + (i % W)] ^= (z1[i] ^ z2[i]); };
+  let th1 = 0, th2 = 0;
+  for (let i = 0; i < N; i++) { if (A[i] === 1) th1 ^= z1[i]; else th2 ^= z2[i]; }
+  const tabu = new Map();
+  let iterNo = 0;
+  const flip = (i) => { A[i] = A[i] === 1 ? 2 : 1; lineHash[(i / W) | 0] ^= (z1[i] ^ z2[i]); lineHash[H + (i % W)] ^= (z1[i] ^ z2[i]); th1 ^= z1[i]; th2 ^= z2[i]; };
+  const hashAfter = (flips) => { let a = th1, b = th2; for (const i of flips) { a ^= z1[i]; b ^= z2[i]; } return a + ':' + b; };
+  const isTabu = (flips, nE) => { if (nE < bestE) return false; const exp = tabu.get(hashAfter(flips)); return exp !== undefined && exp > iterNo; };
   const costs = new Float64Array(P.nLines);
   let E = 0;
   const recompute = () => { E = 0; for (let li = 0; li < P.nLines; li++) { costs[li] = costOf(li); E += costs[li]; } };
@@ -798,12 +835,12 @@ function lsComplete(P, grid, beliefs, budget, seed) {
     for (const i of flips) flip(i);
     return [nE, nc];
   };
-  const applyFlips = (flips, nE, nc) => { for (const i of flips) flip(i); for (const [li, c] of nc) costs[li] = c; E = nE; };
+  const applyFlips = (flips, nE, nc) => { tabu.set(th1 + ':' + th2, iterNo + 220); if (tabu.size > 60000) tabu.clear(); for (const i of flips) flip(i); for (const [li, c] of nc) costs[li] = c; E = nE; };
   let since = 0, restarts = 0;
   const violated = [];
   while (P.work < budget) {
     if (E === 0) { if (P.verify(A)) return { grid: A.slice(), E: 0 }; }
-    since++;
+    since++; iterNo++;
     violated.length = 0;
     let tot = 0;
     for (let li = 0; li < P.nLines; li++) if (costs[li] > 0) { violated.push(li); tot += costs[li]; }
@@ -811,14 +848,32 @@ function lsComplete(P, grid, beliefs, budget, seed) {
     let pick = rnd() * tot, li = violated[0];
     for (const v of violated) { pick -= costs[v]; if (pick <= 0) { li = v; break; } }
     const r = rnd();
-    if (r < 0.5) {
-      const comps = lineCompletionsTop(P, A, grid, li, costs[li] + 2, 16);
+    if (r < 0.14 && E <= 20) {
+      // rectangle swap anchored at the violated line
+      let doneRect = false;
+      for (let t = 0; t < 30 && !doneRect; t++) {
+        let r1, r2, c1, c2;
+        if (li >= H) { c1 = li - H; r1 = (rnd() * H) | 0; r2 = (rnd() * H) | 0; c2 = (rnd() * W) | 0; }
+        else { r1 = li; c1 = (rnd() * W) | 0; r2 = (rnd() * H) | 0; c2 = (rnd() * W) | 0; }
+        if (r1 === r2 || c1 === c2) continue;
+        const cells4 = [r1 * W + c1, r1 * W + c2, r2 * W + c1, r2 * W + c2];
+        if (cells4.some(i => grid[i] !== 0)) continue;
+        if (!(A[cells4[0]] === A[cells4[3]] && A[cells4[1]] === A[cells4[2]] && A[cells4[0]] !== A[cells4[1]])) continue;
+        const [nE, nc] = evalFlips(cells4);
+        const dE = nE - E;
+        if (!isTabu(cells4, nE) && (dE < 0 || (dE === 0 && rnd() < 0.75) || rnd() < 0.03)) applyFlips(cells4, nE, nc);
+        doneRect = true;
+      }
+      if (doneRect) { if (E < bestE) { bestE = E; bestA = A.slice(); since = 0; } continue; }
+    }
+    if (r < 0.55) {
+      const comps = lineCompletionsTop(P, A, grid, li, costs[li] + 3, 24);
       if (comps.length) {
         const scored = comps.map(c => [evalFlips(c)[0], c]).sort((a, b) => a[0] - b[0]);
         const idx = rnd() < 0.6 ? 0 : (rnd() * Math.min(5, scored.length)) | 0;
         const [nE, comp] = scored[idx];
         const dE = nE - E;
-        if (dE <= 0 || rnd() < Math.exp(-dE / temp())) { const [, nc] = evalFlips(comp); applyFlips(comp, nE, nc); }
+        if (!isTabu(comp, nE) && (dE <= 0 || rnd() < Math.exp(-dE / temp()))) { const [, nc] = evalFlips(comp); applyFlips(comp, nE, nc); }
       }
     } else if (r < 0.75) {
       const rep = lineRepair(P, A, grid, li);
@@ -828,7 +883,7 @@ function lsComplete(P, grid, beliefs, budget, seed) {
       if (flips.length) {
         const [nE, nc] = evalFlips(flips);
         const dE = nE - E;
-        if (dE <= 0 ? (dE < 0 || rnd() < 0.6) : rnd() < Math.exp(-dE / temp())) applyFlips(flips, nE, nc);
+        if (!isTabu(flips, nE) && (dE <= 0 ? (dE < 0 || rnd() < 0.6) : rnd() < Math.exp(-dE / temp()))) applyFlips(flips, nE, nc);
       }
     } else {
       const L = P.extract(A, li);
@@ -842,12 +897,12 @@ function lsComplete(P, grid, beliefs, budget, seed) {
         const [nE, nc] = evalFlips([gi]);
         if (nE - E < bD) { bD = nE - E; bI = gi; bNc = nc; bNE = nE; }
       }
-      if (bI >= 0 && (bD <= 0 || rnd() < Math.exp(-bD / temp()))) applyFlips([bI], bNE, bNc);
+      if (bI >= 0 && !isTabu([bI], bNE) && (bD <= 0 || rnd() < Math.exp(-bD / temp()))) applyFlips([bI], bNE, bNc);
     }
     if (E < bestE) { bestE = E; bestA = A.slice(); since = 0; }
     if (since > 3000) {
       restarts++; since = 0;
-      A.set(bestA); initHash();
+      A.set(bestA); initHash(); th1 = 0; th2 = 0; for (let i = 0; i < N; i++) { if (A[i] === 1) th1 ^= z1[i]; else th2 ^= z2[i]; }
       for (let t = 0; t < 5; t++) {
         const v = [];
         for (let l2 = 0; l2 < P.nLines; l2++) if (costs[l2] > 0) v.push(l2);
@@ -855,6 +910,17 @@ function lsComplete(P, grid, beliefs, budget, seed) {
         const l2 = v[(rnd() * v.length) | 0];
         const comps = lineCompletionsTop(P, A, grid, l2, costs[l2] + 2, 12);
         if (comps.length) { const c = comps[(rnd() * comps.length) | 0]; for (const i of c) flip(i); }
+      }
+      // segment perturbation: flip a contiguous run in a violated line
+      {
+        const v = [];
+        for (let l2 = 0; l2 < P.nLines; l2++) if (costs[l2] > 0) v.push(l2);
+        if (v.length) {
+          const l2 = v[(rnd() * v.length) | 0];
+          const LL = l2 < H ? W : H;
+          const start = (rnd() * LL) | 0, len = 5 + ((rnd() * 12) | 0);
+          for (let pp = start; pp < Math.min(LL, start + len); pp++) { const gi = P.cellIndex(l2, pp); if (grid[gi] === 0) flip(gi); }
+        }
       }
       recompute();
       if (E < bestE) { bestE = E; bestA = A.slice(); }
@@ -890,6 +956,33 @@ function smallestComponent(P, grid) {
     if (!best || cells.length < best.cells.length) best = { cells, lines };
   }
   return best;
+}
+
+function allComponents(P, grid) {
+  const { W, H } = P;
+  const seenR = new Uint8Array(H), seenC = new Uint8Array(W);
+  const comps = [];
+  for (let y0 = 0; y0 < H; y0++) {
+    if (seenR[y0]) continue;
+    let has = false;
+    for (let x = 0; x < W; x++) if (grid[y0 * W + x] === 0) { has = true; break; }
+    if (!has) { seenR[y0] = 1; continue; }
+    const cells = [], lines = [];
+    const stack = [y0]; seenR[y0] = 1;
+    while (stack.length) {
+      const y = stack.pop(); lines.push(y);
+      for (let x = 0; x < W; x++) {
+        if (grid[y * W + x] !== 0) continue;
+        cells.push(y * W + x);
+        if (!seenC[x]) {
+          seenC[x] = 1; lines.push(H + x);
+          for (let yy = 0; yy < H; yy++) if (grid[yy * W + x] === 0 && !seenR[yy]) { seenR[yy] = 1; stack.push(yy); }
+        }
+      }
+    }
+    comps.push({ cells, lines });
+  }
+  return comps;
 }
 
 let rngState = 123456789;
@@ -1065,14 +1158,15 @@ function dfs(P, grid0, budget, ctx) {
   if (r0.solved) return r0.solved;
   if (r0.dead) { ctx.deadSet.add(hashGrid(root)); ctx.provenUnsat = true; return null; }
   const stack = [{ grid: root, children: r0.children, idx: 0, depth: 0, cut: false }];
+  let anyCut = false;
   while (stack.length) {
     if (P.work > budget) return null;
     const fr = stack[stack.length - 1];
-    if (fr.idx >= fr.children.length) { if (!fr.cut) ctx.deadSet.add(hashGrid(fr.grid)); stack.pop(); continue; }
+    if (fr.idx >= fr.children.length) { if (!fr.cut) ctx.deadSet.add(hashGrid(fr.grid)); else anyCut = true; stack.pop(); if (stack.length && fr.cut) stack[stack.length - 1].cut = true; continue; }
     const ch = fr.children[fr.idx++];
     ctx.nodes++;
     const gg = applyChild(fr.grid, ch);
-    if (gg === 'cut') { fr.cut = true; continue; }
+    if (gg === 'cut') { fr.cut = true; anyCut = true; continue; }
     if (!gg) continue;
     if (ctx.deadSet.has(hashGrid(gg))) continue;
     const ent = enterNode(gg, fr.depth + 1);
@@ -1080,7 +1174,451 @@ function dfs(P, grid0, budget, ctx) {
     if (ent.dead) { ctx.deadSet.add(hashGrid(gg)); continue; }
     stack.push({ grid: gg, children: ent.children, idx: 0, depth: fr.depth + 1, cut: false });
   }
-  ctx.provenUnsat = true;
+  ctx.provenUnsat = !anyCut;
+  return null;
+}
+
+// BP-guided cell-branching DPLL with nogood learning: cheap nodes
+// (propagation only, probing only when few unknowns remain), branch on the
+// most uncertain cell of the most constrained line in the smallest
+// component, value order by belief sign. On contradiction, conflict
+// analysis over line-forcing provenance yields a nogood (a set of decisions
+// that cannot hold together); nogoods persist across restarts, prune nodes
+// and unit-force cells. Restarts with deterministic noise.
+function cellDFS(P, grid0, budget, ctx, nodeCap) {
+  const beliefs = ctx.beliefs;
+  if (!ctx.deadSet) {
+    ctx.deadSet = new Set();
+    let s0 = 1234567;
+    const lcg = () => { s0 = (s0 * 1103515245 + 12345) & 0x7fffffff; return s0; };
+    ctx.z1 = new Uint32Array(P.N); ctx.z2 = new Uint32Array(P.N);
+    for (let i = 0; i < P.N; i++) { ctx.z1[i] = (lcg() * 65536 + lcg()) >>> 0; ctx.z2[i] = (lcg() * 65536 + lcg()) >>> 0; }
+  }
+  if (!ctx.nogoods) { ctx.nogoods = []; ctx.nogoodKeys = new Set(); ctx.nogoodsByCell = new Map(); ctx.activity = new Float64Array(P.N); ctx.learnCount = 0; ctx.phase = new Int8Array(P.N); }
+  const hashGrid = (g) => { let a = 0, b = 0; for (let i = 0; i < P.N; i++) { if (g[i] === 1) a ^= ctx.z1[i]; else if (g[i] === 2) b ^= ctx.z2[i]; } return a + ':' + b; };
+  const noise = ctx.restart > 0 ? 0.9 : 0;
+  const lineCells = (li) => { const L = li < P.H ? P.W : P.H; const out = []; for (let pp = 0; pp < L; pp++) out.push(P.cellIndex(li, pp)); return out; };
+  const storeNogood = (lits) => {
+    if (!lits.length || lits.length > 220) return -1;
+    for (const [c] of lits) ctx.activity[c] += 1;
+    if (++ctx.learnCount % 400 === 0) for (let i = 0; i < P.N; i++) ctx.activity[i] *= 0.92;
+    lits.sort((a, b) => a[0] - b[0]);
+    const key = lits.map(([c, v]) => c + '=' + v).join(',');
+    if (ctx.nogoodKeys.has(key)) return ctx.nogoods.findIndex(ng => ng.map(([c, v]) => c + '=' + v).join(',') === key);
+    ctx.nogoodKeys.add(key);
+    const idx = ctx.nogoods.length;
+    ctx.nogoods.push(lits);
+    for (const [c] of lits) {
+      let arr = ctx.nogoodsByCell.get(c);
+      if (!arr) { arr = []; ctx.nogoodsByCell.set(c, arr); }
+      arr.push(idx);
+    }
+    if (ctx.nogoods.length > 24000) {
+      const keep = ctx.nogoods.filter(ng => ng.length <= 10);
+      ctx.nogoods = keep.length > 4000 ? keep : ctx.nogoods.slice(-12000);
+      ctx.nogoodKeys = new Set(ctx.nogoods.map(ng => ng.map(([c, v]) => c + '=' + v).join(',')));
+      ctx.nogoodsByCell = new Map();
+      ctx.nogoods.forEach((ng, i) => { for (const [c] of ng) { let arr = ctx.nogoodsByCell.get(c); if (!arr) { arr = []; ctx.nogoodsByCell.set(c, arr); } arr.push(i); } });
+    }
+    return idx;
+  };
+  // 1-UIP conflict analysis: start from the bad line's assignments and
+  // resolve away current-level literals via their forcing lines until one
+  // current-level literal remains. The resulting assignment set is a valid
+  // nogood in any context (line-forcing implications are universal).
+  const learnNogood = (g, prov, provNg, level, badLine, curLevel, decisionCell, initLits = null) => {
+    const C = new Map();
+    if (initLits) { for (const [c, v] of initLits) if (g[c] === v) C.set(c, v); }
+    else for (const c of lineCells(badLine)) if (g[c] !== 0) C.set(c, g[c]);
+    for (let iter = 0; iter < 600; iter++) {
+      let curCount = 0, pick = -1, pickLevel = -1;
+      for (const c of C.keys()) {
+        if (level[c] === curLevel) curCount++;
+        if (c !== decisionCell && (prov[c] >= 0 || prov[c] === -4) && level[c] >= pickLevel) { pick = c; pickLevel = level[c]; }
+      }
+      if (pick < 0) break;
+      if (curCount <= 1 && C.size <= 24) break;
+      C.delete(pick);
+      if (prov[pick] >= 0) {
+        for (const cc of lineCells(prov[pick])) if (cc !== pick && g[cc] !== 0) C.set(cc, g[cc]);
+      } else {
+        const ng = ctx.nogoods[provNg[pick]];
+        if (!ng) break;
+        for (const [cc, vv] of ng) if (cc !== pick) C.set(cc, vv);
+      }
+      if (C.size > 200) break;
+    }
+    P.work += 300 + C.size * 8;
+    const lits = [...C.entries()];
+    const idx = storeNogood(lits);
+    if (idx < 0 || !lits.length) return null;
+    // UIP lit: the (unique, ideally) current-level lit; else decisionCell
+    let uip = null;
+    for (const [c, v] of lits) if (level[c] === curLevel && (uip === null || c === decisionCell)) uip = [c, v];
+    if (!uip) return null;
+    let backLevel = 0;
+    for (const [c] of lits) if (c !== uip[0] && level[c] > backLevel) backLevel = level[c];
+    return { idx, uipCell: uip[0], uipVal: uip[1], backLevel, curLevel };
+  };
+  const chooseCell = (g) => {
+    const comp = smallestComponent(P, g);
+    if (!comp) return -1;
+    if (ctx.focus) {
+      let fcount = 0;
+      for (const c of comp.cells) if (ctx.focus[c]) fcount++;
+      let fcell = -1, fscore = Infinity;
+      for (const c of comp.cells) {
+        if (!ctx.focus[c]) continue;
+        const bel = beliefs ? Math.abs(beliefs[c]) : 2;
+        const im = ctx.impacts && ctx.impacts[c] >= 0 ? ctx.impacts[c] : 0;
+        const sc = fcount > 150 ? (bel * 0.35 - ctx.activity[c] * 2 - im * 0.08 + (noise ? rnd() * noise : 0)) : (bel + (noise ? rnd() * noise : 0));
+        if (sc < fscore) { fscore = sc; fcell = c; }
+      }
+      if (fcell >= 0) return fcell;
+    }
+    let cell = -1, bestScore = -Infinity;
+    for (const c of comp.cells) {
+      const bel = beliefs ? Math.abs(beliefs[c]) : Math.abs((P.rowMarg[c] + P.colMarg[c]) - 1) * 4;
+      const im = ctx.impacts && ctx.impacts[c] >= 0 ? ctx.impacts[c] : 0;
+      const sc = ctx.activity[c] * 2 + im * 0.08 - bel * 0.35 - 0.015 * (P.lineLog[(c / P.W) | 0] + P.lineLog[P.H + (c % P.W)]) + (noise ? rnd() * noise * 2 : 0);
+      if (sc > bestScore) { bestScore = sc; cell = c; }
+    }
+    return cell;
+  };
+  // Nogood scan over candidate nogoods touching delta cells: returns
+  // 'dead' if a nogood is violated, forces unit literals (returns list of
+  // forced [cell, ngIdx]) otherwise.
+  const nogoodScan = (g, delta) => {
+    const cand = new Set();
+    for (const c of delta) { const arr = ctx.nogoodsByCell.get(c); if (arr) for (const i of arr) cand.add(i); }
+    P.work += cand.size * 15;
+    const forces = [];
+    const forcedBy = new Map();
+    for (const i of cand) {
+      const ng = ctx.nogoods[i];
+      let unassigned = -1, unVal = 0, match = true;
+      for (const [c, v] of ng) {
+        if (g[c] === 0) { if (unassigned >= 0) { match = false; break; } unassigned = c; unVal = v; }
+        else if (g[c] !== v) { match = false; break; }
+      }
+      if (!match) continue;
+      if (unassigned < 0) return { deadNg: i };
+      const fv = unVal === 1 ? 2 : 1;
+      const prev = forcedBy.get(unassigned);
+      if (prev && prev[0] !== fv) return { conflictPair: [prev[1], i, unassigned] };
+      forcedBy.set(unassigned, [fv, i]);
+      forces.push([unassigned, fv, i]);
+    }
+    return forces;
+  };
+  const enterNode = (g, prov, provNg, level, depth, delta, decisionCell) => {
+    // nogood unit-forcing loop
+    for (let round = 0; round < 10; round++) {
+      if (!delta.length) break;
+      const scan = nogoodScan(g, delta);
+      if (!Array.isArray(scan)) {
+        let L = null;
+        if (scan.deadNg !== undefined) L = learnNogood(g, prov, provNg, level, -1, depth, decisionCell, ctx.nogoods[scan.deadNg]);
+        else if (scan.conflictPair) {
+          const [i1, i2, cc] = scan.conflictPair;
+          const uni = new Map();
+          for (const [c, v] of ctx.nogoods[i1]) if (c !== cc) uni.set(c, v);
+          for (const [c, v] of ctx.nogoods[i2]) if (c !== cc) uni.set(c, v);
+          L = learnNogood(g, prov, provNg, level, -1, depth, decisionCell, [...uni.entries()]);
+        }
+        return { dead: true, conflict: L };
+      }
+      if (!scan.length) break;
+      const seeds = new Set();
+      let conflict = false;
+      for (const [c, v, ngi] of scan) {
+        if (g[c] === 0) { g[c] = v; prov[c] = -4; provNg[c] = ngi; level[c] = depth; seeds.add((c / P.W) | 0); seeds.add(P.H + (c % P.W)); }
+        else if (g[c] !== v) conflict = true;
+      }
+      if (conflict) return { dead: true };
+      if (!seeds.size) break;
+      const before = g.slice();
+      P.prov = prov;
+      const r = P.propagate(g, [...seeds], budget);
+      P.prov = null;
+      if (r === 0) { const L = learnNogood(g, prov, provNg, level, P.badLine, depth, decisionCell); return { dead: true, conflict: L }; }
+      if (r === -1) break;
+      delta = [];
+      for (let i = 0; i < P.N; i++) if (g[i] !== before[i]) { delta.push(i); level[i] = depth; }
+    }
+    let u = P.unknowns(g);
+    if (u < ctx.bestU) { ctx.bestU = u; ctx.best = g.slice(); }
+    if (u === 0) return { solved: P.verify(g) ? g : null, dead: !P.verify(g) };
+    if (!ctx.noProbe && u > 150 && depth <= 2 && ctx.focus) {
+      const before = g.slice();
+      const slice = Math.min(budget, P.work + Math.min(3_500_000, Math.max(300000, (budget - P.work) * 0.05)));
+      const pr = probe(P, g, slice, ctx.impacts, 60, 40, ctx.focus);
+      for (let i = 0; i < P.N; i++) if (g[i] !== before[i]) { prov[i] = -3; level[i] = depth; }
+      if (pr === 0) return { dead: true };
+      u = P.unknowns(g);
+      if (u < ctx.bestU) { ctx.bestU = u; ctx.best = g.slice(); }
+      if (u === 0) return { solved: P.verify(g) ? g : null, dead: !P.verify(g) };
+    }
+    if (!ctx.noProbe && u <= 150 && (u <= 80 || depth % 2 === 0)) {
+      const before = g.slice();
+      const slice = Math.min(budget, P.work + Math.min(u <= 80 ? 10_000_000 : 3_500_000, Math.max(200000, (budget - P.work) * 0.08)));
+      const pr = probe(P, g, slice, ctx.impacts, 100000, 120, null);
+      for (let i = 0; i < P.N; i++) if (g[i] !== before[i]) { prov[i] = -3; level[i] = depth; }
+      if (pr === 0) return { dead: true };
+      u = P.unknowns(g);
+      if (u < ctx.bestU) { ctx.bestU = u; ctx.best = g.slice(); }
+      if (u === 0) return { solved: P.verify(g) ? g : null, dead: !P.verify(g) };
+    }
+    // Block probing: trial every start of low-start blocks; if exactly
+    // one start survives propagation, force it; if none, dead.
+    if (!ctx.noProbe && u <= 400 && depth <= 3) {
+      const comp0 = smallestComponent(P, g);
+      if (comp0) {
+        const candLines = comp0.lines.slice().sort((a, b) => P.lineLog[a] - P.lineLog[b]).slice(0, 4);
+        let bpChanged = false;
+        for (const li of candLines) {
+          if (P.work > budget - 1_000_000) break;
+          const line = P.lines[li];
+          const L = P.extract(g, li);
+          P.work += L * 9;
+          const r = P.solveDP(line, L);
+          if (!r.ok) return { dead: true };
+          const starts = P.blockStarts(line, L);
+          for (let j = 0; j < line.k; j++) {
+            const st = starts[j];
+            if (st.length < 2 || st.length > 10) continue;
+            const survivors = [];
+            for (const s0 of st) {
+              const tg = g.slice();
+              const seeds = new Set([li]);
+              for (let pp = s0; pp < s0 + line.b[j]; pp++) { const gi = P.cellIndex(li, pp); tg[gi] = 1; seeds.add((gi / P.W) | 0); seeds.add(P.H + (gi % P.W)); }
+              if (s0 > 0) { const gi = P.cellIndex(li, s0 - 1); tg[gi] = 2; seeds.add((gi / P.W) | 0); seeds.add(P.H + (gi % P.W)); }
+              if (s0 + line.b[j] < L) { const gi = P.cellIndex(li, s0 + line.b[j]); tg[gi] = 2; seeds.add((gi / P.W) | 0); seeds.add(P.H + (gi % P.W)); }
+              const pr = P.propagate(tg, [...seeds], budget);
+              if (pr === 1 || pr === -1) survivors.push(s0);
+              if (P.work > budget - 1_000_000) break;
+            }
+            if (!survivors.length) return { dead: true };
+            if (survivors.length === 1) {
+              const s0 = survivors[0];
+              const seeds = new Set([li]);
+              const setCell = (gi, v) => { if (g[gi] === 0) { g[gi] = v; prov[gi] = -3; level[gi] = depth; seeds.add((gi / P.W) | 0); seeds.add(P.H + (gi % P.W)); } };
+              for (let pp = s0; pp < s0 + line.b[j]; pp++) setCell(P.cellIndex(li, pp), 1);
+              if (s0 > 0) setCell(P.cellIndex(li, s0 - 1), 2);
+              if (s0 + line.b[j] < L) setCell(P.cellIndex(li, s0 + line.b[j]), 2);
+              P.prov = prov;
+              const pr = P.propagate(g, [...seeds], budget);
+              P.prov = null;
+              if (pr === 0) return { dead: true };
+              bpChanged = true;
+            }
+          }
+        }
+        if (bpChanged) {
+          u = P.unknowns(g);
+          if (u < ctx.bestU) { ctx.bestU = u; ctx.best = g.slice(); }
+          if (u === 0) return { solved: P.verify(g) ? g : null, dead: !P.verify(g) };
+        }
+      }
+    }
+    // Block branching: if some line has a block with few possible starts,
+    // branch multi-way on its placement (much stronger than cell branching
+    // on plateau puzzles); CDCL learning still applies over cell literals.
+    {
+      const comp = smallestComponent(P, g);
+      if (comp) {
+        const candLines = comp.lines.filter(li => {
+          if (!ctx.focus) return true;
+          const L = li < P.H ? P.W : P.H;
+          for (let pp = 0; pp < L; pp++) { const gi = P.cellIndex(li, pp); if (g[gi] === 0 && ctx.focus[gi]) return true; }
+          return false;
+        }).sort((a, b) => P.lineLog[a] - P.lineLog[b]).slice(0, 10);
+        let bestBlock = null;
+        for (const li of candLines) {
+          const line = P.lines[li];
+          const L = P.extract(g, li);
+          P.work += L * 9;
+          const r = P.solveDP(line, L);
+          if (!r.ok) return { dead: true };
+          const starts = P.blockStarts(line, L);
+          for (let j = 0; j < line.k; j++) {
+            const st = starts[j];
+            if (st.length >= 2 && st.length <= 14 && (!bestBlock || st.length < bestBlock.starts.length)) {
+              const scored = st.map(s0 => {
+                let sc = 0;
+                for (let pp = s0; pp < s0 + line.b[j]; pp++) { const gi = P.cellIndex(li, pp); sc += ctx.guide ? (ctx.guide[gi] === 1 ? 1 : -1) : (beliefs ? beliefs[gi] : 0); }
+                if (s0 > 0) { const gi = P.cellIndex(li, s0 - 1); sc += ctx.guide ? (ctx.guide[gi] === 2 ? 1 : -1) : (beliefs ? -beliefs[gi] : 0); }
+                if (s0 + line.b[j] < L) { const gi = P.cellIndex(li, s0 + line.b[j]); sc += ctx.guide ? (ctx.guide[gi] === 2 ? 1 : -1) : (beliefs ? -beliefs[gi] : 0); }
+                if (noise) sc += rnd() * noise;
+                return [sc, s0];
+              }).sort((a, b) => b[0] - a[0] || a[1] - b[1]);
+              const union = new Set();
+              for (const s0 of st) { for (let pp = Math.max(0, s0 - 1); pp < Math.min(L, s0 + line.b[j] + 1); pp++) union.add(P.cellIndex(li, pp)); }
+              bestBlock = { line: li, bj: j, L, starts: scored.map(([, s0]) => s0), unionCells: [...union] };
+            }
+          }
+          if (bestBlock && bestBlock.starts.length <= 3) break;
+        }
+        if (bestBlock) return { block: bestBlock, order: bestBlock.starts, decisionCells: bestBlock.unionCells };
+      }
+    }
+    const cell = chooseCell(g);
+    if (cell < 0) return { solved: g };
+    let v1;
+    if (ctx.phase && ctx.phase[cell] && (ctx.restart || 0) >= 2) v1 = ctx.phase[cell];
+    else if (ctx.guide) v1 = ctx.guide[cell];
+    if ((ctx.restart || 0) >= 3 && beliefs && Math.abs(beliefs[cell]) < 2 && rnd() < 0.35) v1 = v1 === 1 ? 2 : 1;
+    else if (beliefs) v1 = beliefs[cell] >= 0 ? 1 : 2;
+    else v1 = (P.rowMarg[cell] + P.colMarg[cell]) >= 1 ? 1 : 2;
+    return { cell, order: [v1, v1 === 1 ? 2 : 1], decisionCells: [cell] };
+  };
+  const applyVal = (fr, v) => {
+    const gg = fr.grid.slice();
+    const prov = fr.prov.slice();
+    const provNg = fr.provNg.slice();
+    const level = fr.level.slice();
+    const curLevel = fr.depth + 1;
+    gg[fr.cell] = v; prov[fr.cell] = -1; level[fr.cell] = curLevel; if (ctx.phase) ctx.phase[fr.cell] = v;
+    const before = gg.slice();
+    P.prov = prov;
+    const r = P.propagate(gg, [(fr.cell / P.W) | 0, P.H + (fr.cell % P.W)], budget);
+    P.prov = null;
+    if (r === 0) { const learned = learnNogood(gg, prov, provNg, level, P.badLine, curLevel, fr.cell); return learned ? { conflict: learned } : null; }
+    if (r === -1) return 'cut';
+    const delta = [fr.cell];
+    for (let i = 0; i < P.N; i++) if (gg[i] !== before[i]) { delta.push(i); level[i] = curLevel; }
+    return { gg, prov, provNg, level, delta };
+  };
+  const applyBlock = (fr, s0) => {
+    const gg = fr.grid.slice();
+    const prov = fr.prov.slice();
+    const provNg = fr.provNg.slice();
+    const level = fr.level.slice();
+    const curLevel = fr.depth + 1;
+    const { line: li, bj, L } = fr.block;
+    const line = P.lines[li];
+    const sets = [];
+    for (let pp = s0; pp < s0 + line.b[bj]; pp++) sets.push([P.cellIndex(li, pp), 1]);
+    if (s0 > 0) sets.push([P.cellIndex(li, s0 - 1), 2]);
+    if (s0 + line.b[bj] < L) sets.push([P.cellIndex(li, s0 + line.b[bj]), 2]);
+    const seeds = new Set([li]);
+    let decisionCell = -1;
+    for (const [gi, v] of sets) {
+      if (gg[gi] !== 0 && gg[gi] !== v) return null;
+      if (gg[gi] === 0) { gg[gi] = v; prov[gi] = -1; level[gi] = curLevel; if (ctx.phase) ctx.phase[gi] = v; if (decisionCell < 0) decisionCell = gi; seeds.add((gi / P.W) | 0); seeds.add(P.H + (gi % P.W)); }
+    }
+    if (decisionCell < 0) return null;
+    const before = gg.slice();
+    P.prov = prov;
+    const r = P.propagate(gg, [...seeds], budget);
+    P.prov = null;
+    if (r === 0) { const learned = learnNogood(gg, prov, provNg, level, P.badLine, curLevel, decisionCell); return learned ? { conflict: learned } : null; }
+    if (r === -1) return 'cut';
+    const delta = sets.map(([gi]) => gi);
+    for (let i = 0; i < P.N; i++) if (gg[i] !== before[i]) { delta.push(i); level[i] = curLevel; }
+    return { gg, prov, provNg, level, delta, decisionCell };
+  };
+  const root = grid0.slice();
+  const rootProv = new Int32Array(P.N);
+  for (let i = 0; i < P.N; i++) rootProv[i] = root[i] !== 0 ? -2 : 0;
+  const rootProvNg = new Int32Array(P.N).fill(-1);
+  const rootLevel = new Int32Array(P.N);
+  if (ctx.deadSet.has(hashGrid(root))) { ctx.provenUnsat = true; return null; }
+  const r0 = enterNode(root, rootProv, rootProvNg, rootLevel, 0, [], -1);
+  if (r0.solved) return r0.solved;
+  if (r0.dead) { ctx.deadSet.add(hashGrid(root)); ctx.provenUnsat = true; return null; }
+  const stack = [{ grid: root, prov: rootProv, provNg: rootProvNg, level: rootLevel, cell: r0.cell, block: r0.block, decisionCells: r0.decisionCells || [r0.cell], order: r0.order, idx: 0, depth: 0, cut: false }];
+  let nodes = 0, anyCut = false;
+  while (stack.length) {
+    if (P.work > budget || nodes >= nodeCap) { ctx.provenUnsat = false; return null; }
+    const fr = stack[stack.length - 1];
+    if (fr.idx >= fr.order.length) { if (!fr.cut) ctx.deadSet.add(hashGrid(fr.grid)); else anyCut = true; stack.pop(); if (stack.length && fr.cut) stack[stack.length - 1].cut = true; continue; }
+    const v = fr.order[fr.idx++];
+    nodes++; ctx.nodes++;
+    const ap = fr.block ? applyBlock(fr, v) : applyVal(fr, v);
+    if (ap === 'cut') { fr.cut = true; anyCut = true; continue; }
+    if (!ap) continue;
+    if (ap.conflict) {
+      const L = ap.conflict;
+      if (L.backLevel < L.curLevel && !(fr.decisionCells && fr.decisionCells.includes(L.uipCell))) {
+        // backjump: pop to frame with depth == backLevel, force UIP literal
+        let jumped = false;
+        while (stack.length > 1 && stack[stack.length - 1].depth > L.backLevel) { stack.pop(); anyCut = true; }
+        const tf = stack[stack.length - 1];
+        if (tf && tf.depth === L.backLevel && tf.grid[L.uipCell] === 0) {
+          const gg = tf.grid.slice(); const prov = tf.prov.slice(); const provNg = tf.provNg.slice(); const level = tf.level.slice();
+          gg[L.uipCell] = L.uipVal === 1 ? 2 : 1; prov[L.uipCell] = -4; provNg[L.uipCell] = L.idx; level[L.uipCell] = L.backLevel;
+          const before = gg.slice();
+          P.prov = prov;
+          const r = P.propagate(gg, [(L.uipCell / P.W) | 0, P.H + (L.uipCell % P.W)], budget);
+          P.prov = null;
+          if (r === 1) {
+            const delta = [L.uipCell];
+            for (let i = 0; i < P.N; i++) if (gg[i] !== before[i]) { delta.push(i); level[i] = L.backLevel; }
+            const ent = enterNode(gg, prov, provNg, level, L.backLevel, delta, -1);
+            if (ent.solved) return ent.solved;
+            if (!ent.dead) {
+              tf.grid = gg; tf.prov = prov; tf.provNg = provNg; tf.level = level; tf.cell = ent.cell; tf.block = ent.block; tf.decisionCells = ent.decisionCells || [ent.cell]; tf.order = ent.order; tf.idx = 0; tf.cut = true;
+              jumped = true;
+            }
+          }
+        }
+        if (jumped) continue;
+      }
+      continue;
+    }
+    if (ctx.deadSet.has(hashGrid(ap.gg))) continue;
+    const ent = enterNode(ap.gg, ap.prov, ap.provNg, ap.level, fr.depth + 1, ap.delta, ap.decisionCell !== undefined ? ap.decisionCell : fr.cell);
+    if (ent.solved) return ent.solved;
+    if (ent.dead) {
+      ctx.deadSet.add(hashGrid(ap.gg));
+      if (ent.conflict) {
+        const L = ent.conflict;
+        if (L.backLevel < L.curLevel && !(fr.decisionCells && fr.decisionCells.includes(L.uipCell))) {
+          let jumped = false;
+          while (stack.length > 1 && stack[stack.length - 1].depth > L.backLevel) { stack.pop(); anyCut = true; }
+          const tf = stack[stack.length - 1];
+          if (tf && tf.depth === L.backLevel && tf.grid[L.uipCell] === 0) {
+            const gg = tf.grid.slice(); const prov = tf.prov.slice(); const provNg = tf.provNg.slice(); const level = tf.level.slice();
+            gg[L.uipCell] = L.uipVal === 1 ? 2 : 1; prov[L.uipCell] = -4; provNg[L.uipCell] = L.idx; level[L.uipCell] = L.backLevel;
+            const before = gg.slice();
+            P.prov = prov;
+            const r = P.propagate(gg, [(L.uipCell / P.W) | 0, P.H + (L.uipCell % P.W)], budget);
+            P.prov = null;
+            if (r === 1) {
+              const delta = [L.uipCell];
+              for (let i = 0; i < P.N; i++) if (gg[i] !== before[i]) { delta.push(i); level[i] = L.backLevel; }
+              const ent2 = enterNode(gg, prov, provNg, level, L.backLevel, delta, -1);
+              if (ent2.solved) return ent2.solved;
+              if (!ent2.dead) {
+                tf.grid = gg; tf.prov = prov; tf.provNg = provNg; tf.level = level; tf.cell = ent2.cell; tf.block = ent2.block; tf.decisionCells = ent2.decisionCells || [ent2.cell]; tf.order = ent2.order; tf.idx = 0; tf.cut = true;
+                jumped = true;
+              }
+            }
+          }
+          if (jumped) continue;
+        }
+      }
+      continue;
+    }
+    stack.push({ grid: ap.gg, prov: ap.prov, provNg: ap.provNg, level: ap.level, cell: ent.cell, block: ent.block, decisionCells: ent.decisionCells || [ent.cell], order: ent.order, idx: 0, depth: fr.depth + 1, cut: false });
+  }
+  ctx.provenUnsat = !anyCut;
+  return null;
+}
+// Restarting wrapper: Luby-style node caps, deterministic noise per restart.
+function cellDFSRestarts(P, grid0, budget, ctx) {
+  const caps = [2500, 5000, 10000, 2500, 5000, 10000, 20000, 2500, 5000, 10000, 20000, 40000];
+  for (let r = 0; P.work < budget; r++) {
+    ctx.restart = r;
+    rngState = 424243 + r * 7919;
+    const cap = caps[r % caps.length] * (1 + ((r / caps.length) | 0));
+    const sol = cellDFS(P, grid0, budget, ctx, cap);
+    if (sol) { ctx.restart = 0; return sol; }
+    if (ctx.provenUnsat) break;
+    if (r > 60) break;
+  }
+  ctx.restart = 0;
   return null;
 }
 
@@ -1091,20 +1629,22 @@ function bpDecimate(P, grid, budget, ctx) {
   const impacts = ctx.impacts;
   const check = (g) => {
     const u = P.unknowns(g);
-    if (u >= 1200) return 1;
-    const slice = Math.min(budget, P.work + (u < 300 ? 2_200_000 : 1_100_000));
-    return probe(P, g, slice, impacts, u < 300 ? 100000 : 60, 30);
+    if (u >= 600) return 1;
+    const slice = Math.min(budget, P.work + 2_000_000);
+    return probe(P, g, slice, impacts, 100000, 40);
   };
   const solve = (cur, msgs, depth) => {
     if (P.work > budget) return null;
     const u = P.unknowns(cur);
     if (u === 0) return P.verify(cur) ? cur : null;
-    if (u <= 900) {
-      const pr = probe(P, cur, Math.min(budget, P.work + 18_000_000), impacts, 100000, 90);
+    if (u <= 1400) {
+      const pr = probe(P, cur, Math.min(budget, P.work + 3_000_000), impacts, 100000, 60);
       if (pr === 0) return null;
       if (P.unknowns(cur) === 0) return P.verify(cur) ? cur : null;
       ctx.beliefs = beliefProp(P, cur, Math.min(budget, P.work + 8_000_000), 80, 0, 30, msgs);
-      return dfs(P, cur, budget, ctx);
+      const cd = cellDFSRestarts(P, cur, Math.min(budget, P.work + (budget - P.work) * 0.6), ctx);
+      if (cd) return cd;
+      return P.work < budget ? dfs(P, cur, budget, ctx) : null;
     }
     const bpSlice = Math.min(budget, P.work + Math.max(8_000_000, (budget - P.work) * (depth === 0 ? 0.2 : 0.07)));
     const beliefs = beliefProp(P, cur, bpSlice, depth === 0 ? 160 : 45, 0, 30, msgs);
@@ -1112,9 +1652,9 @@ function bpDecimate(P, grid, budget, ctx) {
     for (let i = 0; i < N; i++) if (cur[i] === 0) order.push(i);
     order.sort((a, b) => Math.abs(beliefs[b]) - Math.abs(beliefs[a]) || a - b);
     // adaptive batch: confident head of the order, sized by belief gap
-    let batchSize = 24;
+    let batchSize = 12;
     const topAbs = order.length ? Math.abs(beliefs[order[0]]) : 0;
-    while (batchSize < Math.min(110, order.length) && Math.abs(beliefs[order[batchSize]]) >= Math.max(3, topAbs * 0.55)) batchSize += 8;
+    while (batchSize < Math.min(48, order.length) && Math.abs(beliefs[order[batchSize]]) >= Math.max(2.5, topAbs * 0.6)) batchSize += 6;
     return tryBatch(cur, order.slice(0, batchSize), beliefs, depth);
   };
   const tryBatch = (cur, batch, beliefs, depth) => {
@@ -1193,7 +1733,7 @@ function solvePuzzle(p, budget, variant = 0) {
     for (let li = 0; li < P.nLines; li++) E += lineCostOf(P, A, grid, li);
     return { A, E };
   };
-  let beliefs = beliefProp(P, grid, Math.min(budget, P.work + (budget - P.work) * 0.28), 260);
+  let beliefs = beliefProp(P, grid, Math.min(budget, P.work + Math.min((budget - P.work) * 0.24, 125_000_000)), 260);
   let plainEval = roundedE(beliefs);
   // if BP looks unconverged (high rounded energy), extend it warm-started
   if (plainEval.E > 24 && beliefs.truncated && area > 1400 && budget - P.work > 70_000_000) {
@@ -1222,11 +1762,11 @@ function solvePuzzle(p, budget, variant = 0) {
   }
   // Reinforced BP under two schedules (warm-started from plain BP); keep the
   // beliefs that round to the lowest energy, keep all as consensus voters.
-  const schedules = variant === 0 ? [[0.15, 15, 220], [0.3, 8, 150]] : variant === 1 ? [[0.3, 8, 150], [0.08, 25, 220]] : [[0.08, 25, 220], [0.15, 15, 220]];
+  const schedules = variant === 0 ? [[0.15, 15, 220, 0.5], [0.3, 8, 150, 0.5], [0.1, 20, 200, 0.35]] : variant === 1 ? [[0.3, 8, 150, 0.5], [0.08, 25, 220, 0.5], [0.22, 5, 180, 0.65]] : variant === 2 ? [[0.08, 25, 220, 0.5], [0.15, 15, 220, 0.5], [0.35, 4, 160, 0.4]] : variant === 3 ? [[0.2, 10, 200, 0.45], [0.12, 30, 240, 0.55], [0.28, 6, 170, 0.3]] : [[0.05, 35, 260, 0.6], [0.4, 3, 140, 0.25], [0.18, 12, 210, 0.5]];
   const bpVoters = [beliefs];
   let rBeliefs = beliefs, rE = plainEval.E;
-  for (const [rf, rs, rr] of schedules) {
-    const rb = beliefProp(P, grid, Math.min(budget, P.work + (budget - P.work) * 0.16), rr, rf, rs, beliefs.msgs);
+  for (const [rf, rs, rr, rd] of schedules) {
+    const rb = beliefProp(P, grid, Math.min(budget, P.work + Math.min((budget - P.work) * 0.11, 45_000_000)), rr, rf, rs, beliefs.msgs, rd);
     const re = roundedE(rb);
     if (P.verify(re.A)) return { grid: re.A, solved: true, work: P.work, P, bestU: 0, nodes: 0, E: 0 };
     bpVoters.push(rb);
@@ -1234,9 +1774,19 @@ function solvePuzzle(p, budget, variant = 0) {
   }
   const reinfBeliefs = bpVoters[1];
   const altBeliefs = bpVoters[2] ?? beliefs;
+  const alt2Beliefs = bpVoters[3] ?? beliefs;
   ctx.beliefs = rBeliefs;
   {
     const sol = bpFix(rBeliefs, 5.0, 0.14);
+    if (sol) return { grid: sol, solved: true, work: P.work, P, bestU: 0, nodes: ctx.nodes, E: 0 };
+  }
+  {
+    ctx.beliefs = rBeliefs;
+    const sol = cellDFSRestarts(P, grid, Math.min(budget, P.work + Math.min((budget - P.work) * 0.12, 35_000_000)), ctx);
+    if (sol) return { grid: sol, solved: true, work: P.work, P, bestU: 0, nodes: ctx.nodes, E: 0 };
+  }
+  {
+    const sol = bpDecimate(P, grid, Math.min(budget, P.work + Math.min((budget - P.work) * 0.16, 70_000_000)), ctx);
     if (sol) return { grid: sol, solved: true, work: P.work, P, bestU: 0, nodes: ctx.nodes, E: 0 };
   }
   const focusDFS = (baseGrid, A, sliceBudget) => {
@@ -1248,8 +1798,9 @@ function solvePuzzle(p, budget, variant = 0) {
       const y = (i / P.W) | 0, x = i % P.W;
       if (costs[y] > 0 || costs[P.H + x] > 0 || Math.abs(rBeliefs[i]) < 2.5 || (A[i] === 1) !== (rBeliefs[i] >= 0)) focus[i] = 1;
     }
-    ctx.guide = A; ctx.focus = focus; ctx.guideWeight = 1.2;
-    const sol = dfs(P, baseGrid, sliceBudget, ctx);
+    ctx.guide = A; ctx.focus = focus; ctx.guideWeight = 1.2; ctx.beliefs = rBeliefs;
+    let sol = dfs(P, baseGrid, Math.min(sliceBudget, P.work + (sliceBudget - P.work) * 0.55), ctx);
+    if (!sol && P.work < sliceBudget) sol = cellDFSRestarts(P, baseGrid, sliceBudget, ctx);
     ctx.guide = null; ctx.focus = null; ctx.guideWeight = 0.4;
     return sol;
   };
@@ -1415,8 +1966,8 @@ function solvePuzzle(p, budget, variant = 0) {
         // keep every option that does not raise this line's cost, plus the
         // best few that raise it slightly (a solution flip can look locally
         // bad when the line's solution differs in several cells)
-        const keep = opts.filter(o => o[0] <= costs[li]);
-        const useOpts = keep.length >= 10 ? keep.slice(0, 20) : opts.slice(0, 12);
+        const keep = opts.filter(o => o[0] <= costs[li] + 1);
+        const useOpts = keep.length >= 10 ? keep.slice(0, 24) : opts.slice(0, 16);
         if (useOpts.length === 0) return null;
         if (!bestOpts || useOpts.length < bestOpts.length) { bestOpts = useOpts; bestLi = li; if (useOpts.length <= 2) break; }
       }
@@ -1440,7 +1991,7 @@ function solvePuzzle(p, budget, variant = 0) {
       return null;
     };
     const lb = Math.max(mx, Math.ceil(E / 2));
-    for (let dmax = lb; dmax <= lb + 40; dmax += 1) {
+    for (let dmax = lb; dmax <= lb + 50; dmax += 1) {
       const r = dfsF(0, dmax);
       if (r) return r;
       if (P.work > sliceBudget) return null;
@@ -1464,9 +2015,9 @@ function solvePuzzle(p, budget, variant = 0) {
         if (li < P.H) rowFlip[gi] = fc; else colFlip[gi] = fc;
       }
     }
-    for (let widen = 0; widen < 3 && P.work < sliceBudget; widen++) {
-      const belThresh = widen === 0 ? 1.5 : widen === 1 ? 3 : 5;
-      const slack = widen; // flip-cost slack over the line's current cost
+    for (let widen = 0; widen < 5 && P.work < sliceBudget; widen++) {
+      const belThresh = [1.5, 3, 5, 8, 12][widen];
+      const slack = Math.min(widen, 4); // flip-cost slack over the line's current cost
       const g = grid.slice();
       const seeds = new Set();
       const focus = new Uint8Array(P.N);
@@ -1476,8 +2027,8 @@ function solvePuzzle(p, budget, variant = 0) {
         const inViolated = costs[y] > 0 || costs[P.H + x] > 0;
         const free = inViolated
           || rowFlip[i] <= costs[y] + slack || colFlip[i] <= costs[P.H + x] + slack
-          || Math.abs(rBeliefs[i]) < belThresh || (A[i] === 1) !== (rBeliefs[i] >= 0) || (widen === 2 && Math.abs(rBeliefs[i]) < 8);
-        if (free) { if (inViolated) focus[i] = 1; }
+          || Math.abs(rBeliefs[i]) < belThresh || (A[i] === 1) !== (rBeliefs[i] >= 0);
+        if (free) { if (inViolated || Math.abs(rBeliefs[i]) < belThresh + 2) focus[i] = 1; }
         else { g[i] = A[i]; seeds.add(y); seeds.add(P.H + x); }
       }
       const pr = P.propagate(g, [...seeds], sliceBudget);
@@ -1485,9 +2036,13 @@ function solvePuzzle(p, budget, variant = 0) {
       if (P.unknowns(g) === 0) { if (P.verify(g)) return g; continue; }
       // belief-guided (not guide=A: A is exactly wrong on the violated lines)
       ctx.focus = focus; ctx.provenUnsat = false; ctx.cheapProbe = true;
-      const wSlice = Math.min(sliceBudget, P.work + (sliceBudget - P.work) * (widen === 2 ? 1 : 0.55));
+      const wSlice = Math.min(sliceBudget, P.work + (sliceBudget - P.work) * (widen >= 3 ? 1 : 0.45));
       ctx.restart = 0;
-      let sol = dfs(P, g, Math.min(wSlice, P.work + (wSlice - P.work) * 0.6), ctx);
+      ctx.beliefs = rBeliefs;
+      ctx.guide = A;
+      let sol = cellDFSRestarts(P, g, Math.min(wSlice, P.work + (wSlice - P.work) * 0.45), ctx);
+      ctx.guide = null;
+      if (!sol && P.work < wSlice) sol = dfs(P, g, Math.min(wSlice, P.work + (wSlice - P.work) * 0.6), ctx);
       if (!sol && P.work < wSlice && !ctx.provenUnsat) {
         ctx.restart = 1; rngState = 555777 + widen * 131;
         sol = dfs(P, g, wSlice, ctx);
@@ -1554,18 +2109,20 @@ function solvePuzzle(p, budget, variant = 0) {
     while (heap.length && P.work < sliceBudget) {
       const nd = hpop();
       nodes++;
-      if (nd.depth >= 24) continue;
+      if (nd.depth >= 30) continue;
       A.set(A0);
       for (const i of nd.flips) A[i] = A[i] === 1 ? 2 : 1;
-      // branch on the violated line with the smallest cost (cheapest to fix)
-      let bestLi = -1, bestCost = Infinity;
-      for (let li = 0; li < P.nLines; li++) if (nd.costs[li] > 0 && nd.costs[li] < bestCost) { bestCost = nd.costs[li]; bestLi = li; }
-      if (bestLi < 0) continue;
-      let bestComps = lineCompletions(A, bestLi, bestCost + 2, 48);
-      if (!bestComps.length) continue;
+      // branch on the violated line with the fewest completions (most constrained)
+      let bestLi = -1, bestCost = Infinity, bestComps = null;
+      for (let li = 0; li < P.nLines; li++) {
+        if (nd.costs[li] === 0) continue;
+        const comps = lineCompletions(A, li, nd.costs[li] + 2, 40);
+        if (comps.length && (!bestComps || comps.length < bestComps.length)) { bestComps = comps; bestLi = li; bestCost = nd.costs[li]; if (comps.length <= 2) break; }
+      }
+      if (bestLi < 0 || !bestComps) continue;
       // rank: fewer flips first, then flip low-confidence cells first
       bestComps.sort((a, b) => a.length - b.length || a.reduce((s, i) => s + Math.abs(rBeliefs[i]), 0) - b.reduce((s, i) => s + Math.abs(rBeliefs[i]), 0));
-      bestComps = bestComps.slice(0, 14);
+      bestComps = bestComps.slice(0, 20);
       for (const comp of bestComps) {
         if (P.work > sliceBudget) break;
         if (comp.length === 0) continue;
@@ -1578,7 +2135,7 @@ function solvePuzzle(p, budget, variant = 0) {
         let h1 = nd.h1, h2 = nd.h2;
         for (const i of comp) { h1 ^= z1[i]; h2 ^= z2[i]; }
         if (nE === 0) { if (P.verify(A)) return A.slice(); }
-        else if (nE <= E0 + 4) {
+        else if (nE <= E0 + 6) {
           const key = h1 + ':' + h2;
           const prev = seen.get(key);
           if (prev === undefined || nd.depth + 1 < prev) {
@@ -1594,37 +2151,753 @@ function solvePuzzle(p, budget, variant = 0) {
     }
     return null;
   };
+  // A* completion search: state = flip set vs A0, g = Hamming distance,
+  // h = max(ceil(E/2), max line cost) (each flip lowers E by at most 2 and
+  // a line's cost by at most 1). Branch on the violated line with the fewest
+  // completions; completions and line costs are cached.
+  const astarComplete = (A0, sliceBudget) => {
+    const costs0 = new Float64Array(P.nLines);
+    let E0 = 0, mx0 = 0;
+    for (let li = 0; li < P.nLines; li++) { costs0[li] = lineCostOf(P, A0, grid, li); E0 += costs0[li]; if (costs0[li] > mx0) mx0 = costs0[li]; }
+    if (E0 === 0) return P.verify(A0) ? A0.slice() : null;
+    rngState = 1357911;
+    const z1 = new Uint32Array(P.N), z2 = new Uint32Array(P.N);
+    for (let i = 0; i < P.N; i++) { z1[i] = (rnd() * 4294967296) >>> 0; z2[i] = (rnd() * 4294967296) >>> 0; }
+    const compCache = new Map();
+    const A = A0.slice();
+    const getComps = (li, maxFlips) => {
+      const L = li < P.H ? P.W : P.H;
+      let h1 = 0, h2 = 0;
+      for (let pp = 0; pp < L; pp++) { const gi = P.cellIndex(li, pp); const idx = pp * 3 + A[gi]; h1 ^= P.zc1[idx]; h2 ^= P.zc2[idx]; }
+      const key = li + ':' + maxFlips + ':' + h1 + ':' + h2;
+      let comps = compCache.get(key);
+      if (comps) { P.work += 200; return comps; }
+      comps = lineCompletions(A, li, maxFlips, 48);
+      if (compCache.size > 200000) compCache.clear();
+      compCache.set(key, comps);
+      return comps;
+    };
+    const heap = [];
+    const hpush = (nd) => { heap.push(nd); let i = heap.length - 1; while (i > 0) { const par = (i - 1) >> 1; const a = heap[par], b = heap[i]; if (a.f < b.f || (a.f === b.f && a.E <= b.E)) break; heap[par] = b; heap[i] = a; i = par; } };
+    const hpop = () => { const top = heap[0]; const last = heap.pop(); if (heap.length) { heap[0] = last; let i = 0; for (;;) { const l = 2 * i + 1, r = l + 1; let m = i; const better = (x, y) => heap[x].f < heap[y].f || (heap[x].f === heap[y].f && heap[x].E < heap[y].E); if (l < heap.length && better(l, m)) m = l; if (r < heap.length && better(r, m)) m = r; if (m === i) break; const t = heap[m]; heap[m] = heap[i]; heap[i] = t; i = m; } } return top; };
+    const seen = new Map();
+    const h0 = Math.max(Math.ceil(E0 / 2), mx0);
+    hpush({ f: h0, g: 0, E: E0, costs: costs0, flips: [], h1: 0, h2: 0 });
+    seen.set('0:0', 0);
+    let nodes = 0;
+    while (heap.length && P.work < sliceBudget) {
+      const nd = hpop();
+      nodes++;
+      A.set(A0);
+      for (const i of nd.flips) A[i] = A[i] === 1 ? 2 : 1;
+      if (nd.E === 0) { if (P.verify(A)) return A.slice(); continue; }
+      // branch line: fewest completions among violated lines
+      let bestLi = -1, bestComps = null;
+      for (let li = 0; li < P.nLines; li++) {
+        if (nd.costs[li] === 0) continue;
+        const comps = getComps(li, nd.costs[li] + 2);
+        if (comps.length && (!bestComps || comps.length < bestComps.length)) { bestComps = comps; bestLi = li; if (comps.length <= 2) break; }
+      }
+      if (bestLi < 0 || !bestComps) continue;
+      const comps = bestComps.slice().sort((a, b) => a.length - b.length || a.reduce((sm, i) => sm + Math.abs(rBeliefs[i]), 0) - b.reduce((sm, i) => sm + Math.abs(rBeliefs[i]), 0)).slice(0, 24);
+      for (const comp of comps) {
+        if (P.work > sliceBudget) break;
+        if (comp.length === 0) continue;
+        const affected = new Set([bestLi]);
+        for (const i of comp) affected.add(bestLi < P.H ? P.H + (i % P.W) : (i / P.W) | 0);
+        for (const i of comp) A[i] = A[i] === 1 ? 2 : 1;
+        const ncosts = nd.costs.slice();
+        let nE = nd.E, nMx = 0;
+        for (const li of affected) { const c = lineCostOf(P, A, grid, li); nE += c - ncosts[li]; ncosts[li] = c; }
+        for (let li = 0; li < P.nLines; li++) if (ncosts[li] > nMx) nMx = ncosts[li];
+        let h1 = nd.h1, h2 = nd.h2;
+        const flipSet = new Set(nd.flips);
+        for (const i of comp) { h1 ^= z1[i]; h2 ^= z2[i]; if (flipSet.has(i)) flipSet.delete(i); else flipSet.add(i); }
+        if (nE === 0) { if (P.verify(A)) return A.slice(); }
+        const g2 = flipSet.size;
+        const key = h1 + ':' + h2;
+        const prev = seen.get(key);
+        if (prev === undefined || g2 < prev) {
+          seen.set(key, g2);
+          const hh = Math.max(Math.ceil(nE / 2), nMx);
+          hpush({ f: g2 + hh, g: g2, E: nE, costs: ncosts, flips: [...flipSet], h1, h2 });
+        }
+        for (const i of comp) A[i] = A[i] === 1 ? 2 : 1;
+      }
+      if (heap.length > 70000) {
+        heap.sort((a, b) => a.f - b.f || a.E - b.E);
+        heap.length = 35000;
+        for (let i = (heap.length >> 1) - 1; i >= 0; i--) { let j = i; for (;;) { const l = 2 * j + 1, r = l + 1; let m = j; const better = (x, y) => heap[x].f < heap[y].f || (heap[x].f === heap[y].f && heap[x].E < heap[y].E); if (l < heap.length && better(l, m)) m = l; if (r < heap.length && better(r, m)) m = r; if (m === j) break; const t = heap[m]; heap[m] = heap[j]; heap[j] = t; j = m; } }
+      }
+    }
+    return null;
+  };
+  // Component repair: fix consensus cells (BP voters + LS bests agree),
+  // propagate, then exact-solve the unknown components smallest-first with
+  // probing; on a proven-unsat component, unfix its lowest-belief fixed
+  // cells and retry. Localized learning unlike global LNS.
+  const componentRepair = (A, sliceBudget) => {
+    const fixedVal = new Int8Array(P.N);
+    for (let i = 0; i < P.N; i++) {
+      if (grid[i] !== 0) continue;
+      let score = 0, minAbs = Infinity;
+      for (const bv of bpVoters) { score += bv[i] >= 0 ? 1 : -1; minAbs = Math.min(minAbs, Math.abs(bv[i])); }
+      for (const lb of lsBests) score += lb.grid[i] === 1 ? 1 : -1;
+      const need = bpVoters.length + lsBests.length - 1;
+      if (Math.abs(score) >= need && minAbs >= 1.2 && (A[i] === 1) === (score > 0)) fixedVal[i] = A[i];
+    }
+    const free = new Uint8Array(P.N);
+    const belOf = (i) => Math.min(Math.abs(beliefs[i]), Math.abs(reinfBeliefs[i]));
+    for (let iter = 0; iter < 30 && P.work < sliceBudget; iter++) {
+      const g = grid.slice();
+      const seeds = new Set();
+      const prov = new Int32Array(P.N);
+      for (let i = 0; i < P.N; i++) {
+        if (g[i] !== 0) { prov[i] = -2; continue; }
+        if (fixedVal[i] !== 0 && !free[i]) { g[i] = fixedVal[i]; prov[i] = -3; seeds.add((i / P.W) | 0); seeds.add(P.H + (i % P.W)); }
+      }
+      P.prov = prov;
+      const pr = P.propagate(g, [...seeds], sliceBudget);
+      P.prov = null;
+      if (pr === 0) {
+        const bl = P.badLine;
+        const conflictLines = new Set([bl]);
+        const L = bl < P.H ? P.W : P.H;
+        for (let pp = 0; pp < L; pp++) { const gi = P.cellIndex(bl, pp); if (prov[gi] >= 0) conflictLines.add(prov[gi]); }
+        const cand = [];
+        for (const li of conflictLines) {
+          const LL = li < P.H ? P.W : P.H;
+          for (let pp = 0; pp < LL; pp++) { const gi = P.cellIndex(li, pp); if (prov[gi] === -3 && !free[gi]) cand.push([belOf(gi), gi]); }
+        }
+        cand.sort((a, b) => a[0] - b[0]);
+        if (!cand.length) return null;
+        for (let t = 0; t < Math.min(24, cand.length); t++) free[cand[t][1]] = 1;
+        continue;
+      }
+      if (pr !== 1) return null;
+      if (P.unknowns(g) === 0) return P.verify(g) ? g : null;
+      const comps = allComponents(P, g).sort((a, b) => a.cells.length - b.cells.length);
+      let progress = false;
+      for (const comp of comps) {
+        if (P.work >= sliceBudget) break;
+        const focus = new Uint8Array(P.N);
+        for (const c of comp.cells) focus[c] = 1;
+        const ngBefore = ctx.nogoods ? ctx.nogoods.length : 0;
+        if (ctx.deadSet && ctx.z1) { let ha = 0, hb = 0; for (let i = 0; i < P.N; i++) { if (g[i] === 1) ha ^= ctx.z1[i]; else if (g[i] === 2) hb ^= ctx.z2[i]; } ctx.deadSet.delete(ha + ':' + hb); }
+        ctx.focus = focus; ctx.guide = A; ctx.guideWeight = 0.8; ctx.beliefs = rBeliefs; ctx.provenUnsat = false; ctx.noProbe = true;
+        let sol = cellDFSRestarts(P, g, Math.min(sliceBudget, P.work + Math.max(8_000_000, (sliceBudget - P.work) * 0.45)), ctx);
+        if (!sol && P.work < sliceBudget && !ctx.provenUnsat) sol = cellDFS(P, g, Math.min(sliceBudget, P.work + Math.max(8_000_000, (sliceBudget - P.work) * 0.5)), ctx, 80000);
+        ctx.noProbe = false;
+        if (!sol && P.work < sliceBudget && !ctx.provenUnsat) sol = dfs(P, g, Math.min(sliceBudget, P.work + Math.max(6_000_000, (sliceBudget - P.work) * 0.3)), ctx);
+        ctx.focus = null; ctx.guide = null; ctx.guideWeight = 0.4;
+        if (sol) return sol;
+        if (ctx.provenUnsat) {
+          // guilty fixed cells: find a focus cell whose both values
+          // contradict under propagation; the fixed cells in both
+          // contradiction cones (provenance BFS from the bad lines)
+          // cannot all hold.
+          const guilty = new Set();
+          const guiltyScore = new Map();
+          {
+            const candCells = comp.cells.slice().sort((a, b) => belOf(a) - belOf(b)).slice(0, 160);
+            const coneOf = (tg, tprov, ngProv, badLine) => {
+              const out = new Map();
+              const seen = new Uint8Array(P.N);
+              let queue = [];
+              if (badLine <= -2 && ctx.nogoods) {
+                for (const [nc] of ctx.nogoods[-badLine - 2]) if (tg[nc]) queue.push(nc);
+              } else {
+                const LL = badLine < P.H ? P.W : P.H;
+                for (let pp = 0; pp < LL; pp++) { const gi = P.cellIndex(badLine, pp); if (tg[gi]) queue.push(gi); }
+              }
+              for (let depth = 0; queue.length && depth < 12; depth++) {
+                const next = [];
+                for (const c of queue) {
+                  if (seen[c]) continue; seen[c] = 1;
+                  if (tprov[c] === -3) out.set(c, 1 / (1 + depth));
+                  else if (tprov[c] >= 0) {
+                    const li = tprov[c];
+                    const L2 = li < P.H ? P.W : P.H;
+                    for (let pp = 0; pp < L2; pp++) { const gi = P.cellIndex(li, pp); if (tg[gi] && !seen[gi]) next.push(gi); }
+                  } else if (tprov[c] === -4 && ngProv[c] >= 0 && ctx.nogoods) {
+                    for (const [nc] of ctx.nogoods[ngProv[c]]) if (tg[nc] && !seen[nc]) next.push(nc);
+                  }
+                }
+                queue = next;
+              }
+              return out;
+            };
+            const trialPropagate = (tg, tprov, ngProv, seedLines) => {
+              let dirty = seedLines;
+              for (let round = 0; round < 40; round++) {
+                P.prov = tprov;
+                const pr = P.propagate(tg, dirty, sliceBudget);
+                P.prov = null;
+                if (pr !== 1) return P.badLine;
+                dirty = [];
+                if (ctx.nogoods) for (let ni = 0; ni < ctx.nogoods.length; ni++) {
+                  const ng = ctx.nogoods[ni];
+                  let un = 0, unCell = -1, unVal = 0, dead = false;
+                  for (const [c, v] of ng) {
+                    if (tg[c] === 0) { un++; unCell = c; unVal = v; if (un > 1) break; }
+                    else if (tg[c] !== v) { dead = true; break; }
+                  }
+                  if (!dead && un === 0) return -(ni + 2);
+                  if (!dead && un === 1) {
+                    tg[unCell] = unVal === 1 ? 2 : 1;
+                    tprov[unCell] = -4; ngProv[unCell] = ni;
+                    dirty.push((unCell / P.W) | 0, P.H + (unCell % P.W));
+                  }
+                }
+                if (!dirty.length) return -1;
+              }
+              return -1;
+            };
+            for (const c of candCells) {
+              if (P.work > compEnd) break;
+              for (const v of [1, 2]) {
+                const tg = g.slice();
+                const tprov = Int32Array.from(prov);
+                const ngProv = new Int32Array(P.N).fill(-1);
+                tg[c] = v; tprov[c] = -1;
+                const bl = trialPropagate(tg, tprov, ngProv, [ (c / P.W) | 0, P.H + (c % P.W) ]);
+                if (bl === -1) continue;
+                for (const [gi, w] of coneOf(tg, tprov, ngProv, bl)) if (!free[gi]) guiltyScore.set(gi, (guiltyScore.get(gi) || 0) + w);
+              }
+            }
+            for (const [gi, sc] of guiltyScore) if (sc >= 1.5) guilty.add(gi);
+            if (!guilty.size) for (const [gi] of guiltyScore) guilty.add(gi);
+          }
+          if (!guilty.size && ctx.nogoods) for (const ng of ctx.nogoods) {
+            let unmatched = 0, unmatchedUnknown = true;
+            for (const [c, v] of ng) if (g[c] !== v) { unmatched++; if (g[c] !== 0) unmatchedUnknown = false; }
+            if (unmatched <= 1 && unmatchedUnknown) for (const [c] of ng) if (prov[c] === -3 && !free[c]) guilty.add(c);
+          }
+          const candSet = new Set(guilty);
+          for (let hop = 0; hop < 2; hop++) {
+            const frontier = [...candSet];
+            for (const gi of frontier) {
+              const y = (gi / P.W) | 0, x = gi % P.W;
+              for (let pp = 0; pp < P.W; pp++) { const cc = y * P.W + pp; if (prov[cc] === -3 && !free[cc]) candSet.add(cc); }
+              for (let pp = 0; pp < P.H; pp++) { const cc = pp * P.W + x; if (prov[cc] === -3 && !free[cc]) candSet.add(cc); }
+            }
+          }
+          let cand = [...candSet].map(gi => [-(guiltyScore.get(gi) || 0), belOf(gi), gi]);
+          if (!cand.length) {
+            for (const li of comp.lines) {
+              const LL = li < P.H ? P.W : P.H;
+              for (let pp = 0; pp < LL; pp++) { const gi = P.cellIndex(li, pp); if (prov[gi] === -3 && !free[gi]) cand.push([0, belOf(gi), gi]); }
+            }
+          }
+          cand.sort((a, b) => a[0] - b[0] || a[1] - b[1]);
+          if (!cand.length) return null;
+          if (guilty.size) { for (let t = 0; t < Math.min(350, cand.length); t++) free[cand[t][2]] = 1; }
+          else for (let t = 0; t < Math.min(90, cand.length); t++) free[cand[t][2]] = 1;
+          progress = true;
+          break;
+        }
+        // component not finished within slice: move to next component
+      }
+      if (!progress) {
+        const cand = [];
+        for (let i = 0; i < P.N; i++) if (prov[i] === -3 && !free[i]) cand.push([belOf(i), i]);
+        cand.sort((a, b) => a[0] - b[0]);
+        if (!cand.length) return null;
+        for (let t = 0; t < Math.min(16, cand.length); t++) free[cand[t][1]] = 1;
+      }
+    }
+    return null;
+  };
+  // BP pinning search: pin candidate cells (in violated lines of the
+  // rounded BP assignment) to the opposite value, refresh BP warm-started,
+  // and keep pins that lower the rounded energy. Flips BP domain walls that
+  // plain LS cannot traverse.
+  const wallRepair = (A, sliceBudget) => {
+    const costs = new Float64Array(P.nLines);
+    for (let li = 0; li < P.nLines; li++) costs[li] = lineCostOf(P, A, grid, li);
+    const vRows = [], vCols = [];
+    for (let y = 0; y < P.H; y++) if (costs[y] > 0) vRows.push(y);
+    for (let x = 0; x < P.W; x++) if (costs[P.H + x] > 0) vCols.push(x);
+    if (!vRows.length && !vCols.length) return P.verify(A) ? A.slice() : null;
+    const tryRegion = (free, iterBudget) => {
+      const g = grid.slice();
+      const seeds = new Set();
+      const focus = new Uint8Array(P.N);
+      for (let i = 0; i < P.N; i++) {
+        if (grid[i] !== 0) continue;
+        if (free[i]) focus[i] = 1;
+        else { g[i] = A[i]; seeds.add((i / P.W) | 0); seeds.add(P.H + (i % P.W)); }
+      }
+      const pr = P.propagate(g, [...seeds], iterBudget);
+      if (pr !== 1) return null;
+      if (P.unknowns(g) === 0) return P.verify(g) ? g : null;
+      ctx.focus = focus; ctx.guide = A; ctx.beliefs = rBeliefs; ctx.provenUnsat = false; ctx.guideWeight = 0.85;
+      let sol = cellDFSRestarts(P, g, Math.min(iterBudget, P.work + (iterBudget - P.work) * 0.5), ctx);
+      if (!sol && P.work < iterBudget && !ctx.provenUnsat) sol = dfs(P, g, Math.min(iterBudget, P.work + (iterBudget - P.work) * 0.55), ctx);
+      if (!sol && P.work < iterBudget && !ctx.provenUnsat) sol = cellDFS(P, g, iterBudget, ctx, 300000);
+      ctx.focus = null; ctx.guide = null; ctx.guideWeight = 0.4;
+      return sol;
+    };
+    // disagreement region: BP voters split or weak belief, dilated
+    {
+      const free = new Uint8Array(P.N);
+      for (let i = 0; i < P.N; i++) {
+        if (grid[i] !== 0) continue;
+        let pos = 0, neg = 0;
+        for (const bv of bpVoters) { if (bv[i] >= 0) pos++; else neg++; }
+        const y = (i / P.W) | 0, x = i % P.W;
+        if ((pos && neg) || Math.abs(rBeliefs[i]) < 3 || costs[y] > 0 || costs[P.H + x] > 0) free[i] = 1;
+      }
+      const dil = free.slice();
+      for (let i = 0; i < P.N; i++) if (free[i]) {
+        const y = (i / P.W) | 0, x = i % P.W;
+        for (let dy = -2; dy <= 2; dy++) for (let dx = -2; dx <= 2; dx++) {
+          const yy = y + dy, xx = x + dx;
+          if (yy >= 0 && yy < P.H && xx >= 0 && xx < P.W) dil[yy * P.W + xx] = 1;
+        }
+      }
+      const iterBudget = Math.min(sliceBudget, P.work + Math.max(15_000_000, (sliceBudget - P.work) * 0.4));
+      const sol = tryRegion(dil, iterBudget);
+      if (sol) return sol;
+    }
+    // widening full bands around violated lines; widen again on proven-unsat
+    for (let d = 14; d <= 46 && P.work < sliceBudget; d += 8) {
+      const free = new Uint8Array(P.N);
+      for (let i = 0; i < P.N; i++) {
+        if (grid[i] !== 0) continue;
+        const y = (i / P.W) | 0, x = i % P.W;
+        let f = costs[y] > 0 || costs[P.H + x] > 0 || Math.abs(rBeliefs[i]) < 3;
+        if (!f) for (const vy of vRows) if (Math.abs(y - vy) <= d) { f = true; break; }
+        if (!f) for (const vx of vCols) if (Math.abs(x - vx) <= d) { f = true; break; }
+        if (f) free[i] = 1;
+      }
+      const iterBudget = Math.min(sliceBudget, P.work + Math.max(12_000_000, (sliceBudget - P.work) * 0.55));
+      const sol = tryRegion(free, iterBudget);
+      if (sol) return sol;
+    }
+    return null;
+  };
+  const bpPinSearch = (sliceBudget) => {
+    let cur = grid.slice();
+    let curBel = rBeliefs;
+    let curE = rE;
+    const pinned = new Uint8Array(P.N);
+    const roundA = (bel, g) => {
+      const A = new Int8Array(P.N);
+      for (let i = 0; i < P.N; i++) A[i] = g[i] !== 0 ? g[i] : (bel[i] >= 0 ? 1 : 2);
+      let E = 0;
+      for (let li = 0; li < P.nLines; li++) E += lineCostOf(P, A, g, li);
+      return { A, E };
+    };
+    for (let iter = 0; iter < 26 && P.work < sliceBudget; iter++) {
+      const { A, E } = roundA(curBel, cur);
+      if (E === 0 && P.verify(A)) return A;
+      curE = E;
+      const costs = new Float64Array(P.nLines);
+      for (let li = 0; li < P.nLines; li++) costs[li] = lineCostOf(P, A, cur, li);
+      const cand = [];
+      for (let i = 0; i < P.N; i++) {
+        if (cur[i] !== 0 || pinned[i]) continue;
+        const y = (i / P.W) | 0, x = i % P.W;
+        if (costs[y] > 0 || costs[P.H + x] > 0) cand.push([Math.abs(curBel[i]), i]);
+      }
+      if (!cand.length) break;
+      cand.sort((a, b) => a[0] - b[0] || a[1] - b[1]);
+      let best = null;
+      for (const [, cell] of cand.slice(0, 6)) {
+        if (P.work >= sliceBudget) break;
+        const g2 = cur.slice();
+        g2[cell] = A[cell] === 1 ? 2 : 1;
+        const pr = P.propagate(g2, [(cell / P.W) | 0, P.H + (cell % P.W)], sliceBudget);
+        if (pr !== 1) continue;
+        if (P.unknowns(g2) === 0) { if (P.verify(g2)) return g2; continue; }
+        const bel2 = beliefProp(P, g2, Math.min(sliceBudget, P.work + 6_000_000), 15, 0.12, 5, curBel.msgs);
+        const r2 = roundA(bel2, g2);
+        if (r2.E === 0 && P.verify(r2.A)) return r2.A;
+        if (!best || r2.E < best.E) best = { E: r2.E, g: g2, bel: bel2, cell };
+      }
+      if (!best) break;
+      if (best.E <= curE + 6) {
+        const improved = best.E < curE;
+        cur = best.g; curBel = best.bel; pinned[best.cell] = 1;
+        if (improved || iter % 3 === 2) {
+          const ls = localSearch(P, cur, curBel, Math.min(sliceBudget, P.work + Math.min((sliceBudget - P.work) * 0.22, 22_000_000)), 606060 + iter * 131, 1);
+          if (ls.E === 0 && P.verify(ls.grid)) return ls.grid;
+          if (ls.E <= 8) {
+            const rr = regionRepair(ls.grid.slice(), Math.min(sliceBudget, P.work + Math.min((sliceBudget - P.work) * 0.3, 30_000_000)));
+            if (rr) return rr;
+            const fd = flipDFS(ls.grid.slice(), Math.min(sliceBudget, P.work + Math.min((sliceBudget - P.work) * 0.2, 18_000_000)));
+            if (fd) return fd;
+          }
+        }
+      } else break;
+    }
+    return null;
+  };
+  // Region repair / LNS: free a spatial region (bands around violated lines,
+  // then random blocks near violated cells), fix everything else to A, and
+  // exact-search the region with guide=A. Widening bands first; random blocks
+  // after. Strong when the BP/LS error is a localized domain wall.
+  const regionRepair = (A, sliceBudget) => {
+    const costs = new Float64Array(P.nLines);
+    for (let li = 0; li < P.nLines; li++) costs[li] = lineCostOf(P, A, grid, li);
+    const vRows = [], vCols = [];
+    for (let y = 0; y < P.H; y++) if (costs[y] > 0) vRows.push(y);
+    for (let x = 0; x < P.W; x++) if (costs[P.H + x] > 0) vCols.push(x);
+    if (!vRows.length && !vCols.length) return P.verify(A) ? A.slice() : null;
+    const tryRegion = (free, iterBudget) => {
+      const g = grid.slice();
+      const seeds = new Set();
+      const focus = new Uint8Array(P.N);
+      for (let i = 0; i < P.N; i++) {
+        if (grid[i] !== 0) continue;
+        if (free[i]) { const y = (i / P.W) | 0, x = i % P.W; if (costs[y] > 0 || costs[P.H + x] > 0 || Math.abs(rBeliefs[i]) < 6) focus[i] = 1; }
+        else { g[i] = A[i]; seeds.add((i / P.W) | 0); seeds.add(P.H + (i % P.W)); }
+      }
+      const pr = P.propagate(g, [...seeds], iterBudget);
+      if (pr !== 1) return null;
+      if (P.unknowns(g) === 0) return P.verify(g) ? g : null;
+      const prb = probe(P, g, Math.min(iterBudget, P.work + 3_000_000), ctx.impacts, 80, 30, focus);
+      if (prb === 0) return null;
+      if (P.unknowns(g) === 0) return P.verify(g) ? g : null;
+      ctx.focus = focus; ctx.guide = A; ctx.beliefs = rBeliefs; ctx.provenUnsat = false;
+      ctx.guideWeight = 0.8;
+      let sol = dfs(P, g, Math.min(iterBudget, P.work + (iterBudget - P.work) * 0.55), ctx);
+      ctx.guideWeight = 0.4;
+      if (!sol && P.work < iterBudget) sol = cellDFSRestarts(P, g, iterBudget, ctx);
+      ctx.focus = null; ctx.guide = null;
+      return sol;
+    };
+    // rectangles at violated row/col intersections (domain-wall sites)
+    const centers = [];
+    for (const vy of vRows) for (const vx of vCols) centers.push([vy, vx]);
+    if (!centers.length) for (const vy of vRows) centers.push([vy, (P.W / 2) | 0]);
+    if (!centers.length) for (const vx of vCols) centers.push([(P.H / 2) | 0, vx]);
+    for (const [cy, cx] of centers.slice(0, 2)) {
+      for (const d of [11, 17, 24]) {
+        if (P.work >= sliceBudget) return null;
+        const free = new Uint8Array(P.N);
+        for (let i = 0; i < P.N; i++) {
+          if (grid[i] !== 0) continue;
+          const y = (i / P.W) | 0, x = i % P.W;
+          if ((Math.abs(y - cy) <= d && Math.abs(x - cx) <= d) || costs[y] > 0 || costs[P.H + x] > 0) free[i] = 1;
+        }
+        const iterBudget = Math.min(sliceBudget, P.work + Math.max(10_000_000, (sliceBudget - P.work) * 0.35));
+        const sol = tryRegion(free, iterBudget);
+        if (sol) return sol;
+      }
+    }
+    // widening bands around violated lines
+    for (const d of [5, 9, 14, 20, 28]) {
+      if (P.work >= sliceBudget) return null;
+      const free = new Uint8Array(P.N);
+      for (let i = 0; i < P.N; i++) {
+        if (grid[i] !== 0) continue;
+        const y = (i / P.W) | 0, x = i % P.W;
+        let f = costs[y] > 0 || costs[P.H + x] > 0 || Math.abs(rBeliefs[i]) < 2.5;
+        if (!f) for (const vy of vRows) if (Math.abs(y - vy) <= d) { f = true; break; }
+        if (!f) for (const vx of vCols) if (Math.abs(x - vx) <= d) { f = true; break; }
+        if (f) free[i] = 1;
+      }
+      const iterBudget = Math.min(sliceBudget, P.work + Math.max(8_000_000, (sliceBudget - P.work) * 0.3));
+      const sol = tryRegion(free, iterBudget);
+      if (sol) return sol;
+    }
+    // random blocks near violated cells
+    rngState = 98712345 + variant * 31337;
+    const vCells = [];
+    for (let i = 0; i < P.N; i++) { const y = (i / P.W) | 0, x = i % P.W; if (grid[i] === 0 && (costs[y] > 0 || costs[P.H + x] > 0)) vCells.push(i); }
+    for (let iter = 0; iter < 60 && P.work < sliceBudget; iter++) {
+      const c = vCells.length ? vCells[(rnd() * vCells.length) | 0] : (rnd() * P.N) | 0;
+      const cy = (c / P.W) | 0, cx = c % P.W;
+      const hh = 9 + ((rnd() * 14) | 0), hw = 9 + ((rnd() * 14) | 0);
+      const y0 = Math.max(0, cy - hh + ((rnd() * 8) | 0)), x0 = Math.max(0, cx - hw + ((rnd() * 8) | 0));
+      const y1 = Math.min(P.H - 1, y0 + 2 * hh), x1 = Math.min(P.W - 1, x0 + 2 * hw);
+      const free = new Uint8Array(P.N);
+      for (let i = 0; i < P.N; i++) {
+        if (grid[i] !== 0) continue;
+        const y = (i / P.W) | 0, x = i % P.W;
+        if ((y >= y0 && y <= y1 && x >= x0 && x <= x1) || costs[y] > 0 || costs[P.H + x] > 0) free[i] = 1;
+      }
+      const iterBudget = Math.min(sliceBudget, P.work + Math.max(8_000_000, (sliceBudget - P.work) * 0.25));
+      const sol = tryRegion(free, iterBudget);
+      if (sol) return sol;
+    }
+    return null;
+  };
+  // Depth-first flip search: branch on completions of the most constrained
+  // violated line, children ordered by resulting E, iterative deepening on
+  // total flips, transposition on flip-set hash. Dives to deep solutions
+  // that best-first/A* plateau search misses.
+  const flipDFS = (A0, sliceBudget) => {
+    const costs0 = new Float64Array(P.nLines);
+    let E0 = 0;
+    for (let li = 0; li < P.nLines; li++) { costs0[li] = lineCostOf(P, A0, grid, li); E0 += costs0[li]; }
+    if (E0 === 0) return P.verify(A0) ? A0.slice() : null;
+    rngState = 24681357;
+    const z1 = new Uint32Array(P.N), z2 = new Uint32Array(P.N);
+    for (let i = 0; i < P.N; i++) { z1[i] = (rnd() * 4294967296) >>> 0; z2[i] = (rnd() * 4294967296) >>> 0; }
+    const compCache = new Map();
+    const A = A0.slice();
+    const flipped = new Uint8Array(P.N);
+    const getComps = (li, maxFlips) => {
+      const L = li < P.H ? P.W : P.H;
+      let h1 = 0, h2 = 0;
+      for (let pp = 0; pp < L; pp++) { const gi = P.cellIndex(li, pp); const idx = pp * 3 + A[gi]; h1 ^= P.zc1[idx]; h2 ^= P.zc2[idx]; }
+      const key = li + ':' + maxFlips + ':' + h1 + ':' + h2;
+      let comps = compCache.get(key);
+      if (comps) { P.work += 200; return comps; }
+      comps = lineCompletions(A, li, maxFlips, 200);
+      if (compCache.size > 200000) compCache.clear();
+      compCache.set(key, comps);
+      return comps;
+    };
+    const seen = new Map();
+    let found = null;
+    const dfsF = (costsIn, E, flipCount, h1, h2, cap, depth) => {
+      if (found) return true;
+      if (P.work > sliceBudget || depth > 90) return false;
+      if (E === 0) { if (P.verify(A)) { found = A.slice(); return true; } return false; }
+      if (flipCount >= cap) return false;
+      const key = h1 + ':' + h2;
+      const prev = seen.get(key);
+      if (prev !== undefined && prev <= flipCount) return false;
+      seen.set(key, flipCount);
+      // forced-flip propagation: cells flipped in every completion of a
+      // violated line (within cost+3 flips) are flipped in all near
+      // solutions; apply them before branching.
+      const costs = costsIn.slice();
+      const appliedForced = [];
+      for (let fiter = 0; fiter < 5; fiter++) {
+        let changed = false;
+        for (let li = 0; li < P.nLines; li++) {
+          if (costs[li] === 0) continue;
+          const comps = getComps(li, costs[li] + 5);
+          if (!comps.length) { for (const i of appliedForced) { A[i] = A[i] === 1 ? 2 : 1; flipped[i] ^= 1; } return false; }
+          const inter = new Set(comps[0]);
+          for (let ci = 1; ci < comps.length && inter.size; ci++) { const cs = new Set(comps[ci]); for (const i of inter) if (!cs.has(i)) inter.delete(i); }
+          if (!inter.size) continue;
+          const affected = new Set([li]);
+          for (const i of inter) { A[i] = A[i] === 1 ? 2 : 1; flipped[i] ^= 1; appliedForced.push(i); h1 ^= z1[i]; h2 ^= z2[i]; flipCount += flipped[i] ? 1 : -1; affected.add(li < P.H ? P.H + (i % P.W) : (i / P.W) | 0); }
+          for (const ali of affected) { const c = lineCostOf(P, A, grid, ali); E += c - costs[ali]; costs[ali] = c; }
+          changed = true;
+          if (E === 0) { if (P.verify(A)) { found = A.slice(); return true; } }
+          if (flipCount > cap || P.work > sliceBudget) { for (const i of appliedForced) { A[i] = A[i] === 1 ? 2 : 1; flipped[i] ^= 1; } return false; }
+          break;
+        }
+        if (!changed) break;
+      }
+      const undoForced = () => { for (const i of appliedForced) { A[i] = A[i] === 1 ? 2 : 1; flipped[i] ^= 1; } };
+      // branch line: fewest completions among violated lines
+      let bestLi = -1, bestComps = null;
+      for (let li = 0; li < P.nLines; li++) {
+        if (costs[li] === 0) continue;
+        const comps = getComps(li, costs[li] + 5);
+        if (comps.length && (!bestComps || comps.length < bestComps.length)) { bestComps = comps; bestLi = li; if (comps.length <= 2) break; }
+      }
+      if (bestLi < 0 || !bestComps) { undoForced(); return false; }
+      // prefilter completions by (flips, belief mass), then exact-order by nE
+      const pre = bestComps.filter(c => c.length > 0).sort((a, b) => a.length - b.length).slice(0, 48);
+      const children = [];
+      for (const comp of pre) {
+        const affected = new Set([bestLi]);
+        for (const i of comp) affected.add(bestLi < P.H ? P.H + (i % P.W) : (i / P.W) | 0);
+        for (const i of comp) A[i] = A[i] === 1 ? 2 : 1;
+        let nE = E;
+        const nc = new Map();
+        for (const li of affected) { const c = lineCostOf(P, A, grid, li); nc.set(li, c); nE += c - costs[li]; }
+        for (const i of comp) A[i] = A[i] === 1 ? 2 : 1;
+        if (nE <= E0 + 10) children.push([nE, comp, nc]);
+      }
+      children.sort((a, b) => a[0] - b[0] || a[1].length - b[1].length);
+      for (const [nE, comp, nc] of children) {
+        let nh1 = h1, nh2 = h2, nFlip = flipCount;
+        for (const i of comp) { nh1 ^= z1[i]; nh2 ^= z2[i]; nFlip += flipped[i] ? -1 : 1; }
+        if (nFlip > cap) continue;
+        for (const i of comp) { A[i] = A[i] === 1 ? 2 : 1; flipped[i] ^= 1; }
+        const saved = [];
+        for (const [li, c] of nc) { saved.push([li, costs[li]]); costs[li] = c; }
+        if (dfsF(costs, nE, nFlip, nh1, nh2, cap, depth + 1)) return true;
+        for (const [li, c] of saved) costs[li] = c;
+        for (const i of comp) { A[i] = A[i] === 1 ? 2 : 1; flipped[i] ^= 1; }
+        if (P.work > sliceBudget) { undoForced(); return false; }
+      }
+      undoForced();
+      return false;
+    };
+    for (const cap of [24, 40, 64, 96, 140, 200]) {
+      seen.clear();
+      A.set(A0); flipped.fill(0);
+      const costs = costs0.slice();
+      if (dfsF(costs, E0, 0, 0, 0, cap, 0)) return found;
+      if (P.work > sliceBudget) return null;
+    }
+    return null;
+  };
   let lsBest = null;
   const lsBests = [];
-  const lsRound = (seed, lsFrac, bel = rBeliefs, tempScale = 1) => {
-    const ls = localSearch(P, grid, bel, Math.min(budget, P.work + (budget - P.work) * lsFrac), seed + variant * 1000003, tempScale);
+  const lsRound = (seed, lsFrac, bel = rBeliefs, tempScale = 1, phaseBudget = budget) => {
+    const ls = localSearch(P, grid, bel, Math.min(phaseBudget, P.work + (phaseBudget - P.work) * lsFrac), seed + variant * 1000003, tempScale);
     if (ls.E === 0 && P.verify(ls.grid)) return ls.grid;
     lsBests.push(ls);
     if (!lsBest || ls.E < lsBest.E) lsBest = ls;
     let A2 = ls.grid;
     if (ls.E <= 24) {
       A2 = ls.grid.slice();
-      const pf = pairFlip(A2, Math.min(budget, P.work + (budget - P.work) * 0.06));
+      const pf = pairFlip(A2, Math.min(phaseBudget, P.work + Math.min((phaseBudget - P.work) * 0.05, 8_000_000)));
       if (pf) return pf;
-      const rd = repairDFS(A2, Math.min(budget, P.work + (budget - P.work) * (ls.E <= 10 ? 0.45 : 0.3)));
+      const fd = flipDFS(A2, Math.min(phaseBudget, P.work + Math.min((phaseBudget - P.work) * 0.25, ls.E <= 10 ? 35_000_000 : 22_000_000)));
+      if (fd) return fd;
+      const rd = repairDFS(A2, Math.min(phaseBudget, P.work + Math.min((phaseBudget - P.work) * 0.4, ls.E <= 10 ? 75_000_000 : 45_000_000)));
       if (rd) return rd;
-      const cs = completionSearch(A2, Math.min(budget, P.work + (budget - P.work) * 0.35));
+      const rr = regionRepair(A2, Math.min(phaseBudget, P.work + Math.min((phaseBudget - P.work) * 0.4, ls.E <= 10 ? 75_000_000 : 45_000_000)));
+      if (rr) return rr;
+      const ac = astarComplete(A2, Math.min(phaseBudget, P.work + Math.min((phaseBudget - P.work) * 0.15, 18_000_000)));
+      if (ac) return ac;
+      const cs = completionSearch(A2, Math.min(phaseBudget, P.work + Math.min((phaseBudget - P.work) * 0.12, 12_000_000)));
       if (cs) return cs;
-      const fs = flipSearch(A2, Math.min(budget, P.work + (budget - P.work) * 0.15));
+      const fs = flipSearch(A2, Math.min(phaseBudget, P.work + Math.min((phaseBudget - P.work) * 0.12, 12_000_000)));
       if (fs) return fs;
       }
     return null;
   };
+  // Phase milestones: guaranteed slices for each closer family, computed
+  // from the budget remaining after the BP phases.
+  const rem0 = budget - P.work;
+  const ms = (f) => Math.min(budget, P.work + rem0 * f);
+  const ls1End = ms(0.26), regionEnd = ms(0.32), compEnd = ms(0.50), wallEnd = ms(0.68), dfsEnd = ms(0.75), pinEnd = ms(0.79), focusEnd = ms(0.82), lcEnd = ms(0.87), ls2End = ms(0.91);
   {
-    const s1 = lsRound(424242, 0.16);
+    const s1 = lsRound(424242, 0.30, rBeliefs, 1, ls1End);
     if (s1) return { grid: s1, solved: true, work: P.work, P, bestU: 0, nodes: ctx.nodes, E: 0 };
   }
+  if (P.work < budget && lsBest && lsBest.E <= 8) {
+    const fdE = flipDFS(lsBest.grid.slice(), Math.min(regionEnd, P.work + 80_000_000));
+    if (fdE) return { grid: fdE, solved: true, work: P.work, P, bestU: 0, nodes: ctx.nodes, E: 0 };
+  }
+  if (P.work < budget && lsBest && lsBest.E <= 24) {
+    const rr = regionRepair(lsBest.grid.slice(), regionEnd);
+    if (rr) return { grid: rr, solved: true, work: P.work, P, bestU: 0, nodes: ctx.nodes, E: 0 };
+  }
+  if (P.work < budget && lsBest && lsBest.E <= 24) {
+    const cr = componentRepair(lsBest.grid.slice(), compEnd);
+    if (cr) return { grid: cr, solved: true, work: P.work, P, bestU: 0, nodes: ctx.nodes, E: 0 };
+  }
+  if (P.work < budget && lsBest && lsBest.E <= 24) {
+    const wr = wallRepair(lsBest.grid.slice(), wallEnd);
+    if (wr) return { grid: wr, solved: true, work: P.work, P, bestU: 0, nodes: ctx.nodes, E: 0 };
+  }
+  if (P.work < budget && lsBest && lsBest.E <= 24) {
+    // Wall flip: branch on BP-disagreement + violated-line cells with the
+    // guide flipped on disagreement cells (the LS basin is wrong exactly
+    // there; following it leads to dead ends).
+    const A = lsBest.grid;
+    const focus = new Uint8Array(P.N);
+    const guide2 = A.slice();
+    let nDis = 0;
+    for (let i = 0; i < P.N; i++) {
+      if (grid[i] !== 0) continue;
+      let pos = 0, neg = 0;
+      for (const bv of bpVoters) { if (bv[i] >= 0) pos++; else neg++; }
+      const y = (i / P.W) | 0, x = i % P.W;
+      const dis = pos && neg;
+      if (dis || Math.abs(rBeliefs[i]) < 2.5) { guide2[i] = A[i] === 1 ? 2 : 1; nDis++; }
+      if (dis || Math.abs(rBeliefs[i]) < 1.5 || lineCostOf(P, A, grid, y) > 0 || lineCostOf(P, A, grid, P.H + x) > 0) focus[i] = 1;
+    }
+    if (nDis > 0) {
+      ctx.focus = focus; ctx.guide = guide2; ctx.beliefs = rBeliefs; ctx.guideWeight = 0.85;
+      let sol = cellDFSRestarts(P, grid, Math.min(dfsEnd, P.work + (dfsEnd - P.work) * 0.55), ctx);
+      if (!sol && P.work < dfsEnd) sol = cellDFS(P, grid, dfsEnd, ctx, 250000);
+      ctx.focus = null; ctx.guide = null; ctx.guideWeight = 0.4;
+      if (sol) return { grid: sol, solved: true, work: P.work, P, bestU: 0, nodes: ctx.nodes, E: 0 };
+    }
+  }
+  if (P.work < budget && lsBest && lsBest.E <= 24) {
+    // Block-branching DFS with probing, focused on violated/low-belief
+    // cells, guide = LS best; a few restarts with noise.
+    const A = lsBest.grid;
+    const focus = new Uint8Array(P.N);
+    for (let i = 0; i < P.N; i++) {
+      if (grid[i] !== 0) continue;
+      const y = (i / P.W) | 0, x = i % P.W;
+      if (Math.abs(rBeliefs[i]) < 4 || lineCostOf(P, A, grid, y) > 0 || lineCostOf(P, A, grid, P.H + x) > 0) focus[i] = 1;
+    }
+    ctx.focus = focus; ctx.guide = A; ctx.beliefs = rBeliefs; ctx.guideWeight = 0.85;
+    let sol = null;
+    for (let r = 0; r < 3 && P.work < dfsEnd && !sol; r++) {
+      ctx.restart = r; rngState = 777000 + r * 131 + variant * 1000003;
+      sol = dfs(P, grid, Math.min(dfsEnd, P.work + (dfsEnd - P.work) * (r === 2 ? 1 : 0.45)), ctx);
+      if (ctx.provenUnsat) break;
+    }
+    ctx.restart = 0; ctx.focus = null; ctx.guide = null; ctx.guideWeight = 0.4;
+    if (sol) return { grid: sol, solved: true, work: P.work, P, bestU: 0, nodes: ctx.nodes, E: 0 };
+  }
+  if (P.work < budget && lsBest && lsBest.E <= 24) {
+    const bp = bpPinSearch(pinEnd);
+    if (bp) return { grid: bp, solved: true, work: P.work, P, bestU: 0, nodes: ctx.nodes, E: 0 };
+  }
   if (P.work < budget && lsBest) {
-    const sol = focusDFS(grid, lsBest.grid, Math.min(budget, P.work + (budget - P.work) * 0.34));
+    const sol = focusDFS(grid, lsBest.grid, focusEnd);
     if (sol) return { grid: sol, solved: true, work: P.work, P, bestU: 0, nodes: ctx.nodes, E: 0 };
     }
+  // Finish near-complete CDCL grids: ctx.best is propagation-closed with
+  // few unknowns; completing it (or proving it dead and learning from it)
+  // is cheap and often decisive on plateau puzzles.
+  if (P.work < budget && ctx.best && ctx.bestU <= 90) {
+    ctx.guide = lsBest ? lsBest.grid : null; ctx.beliefs = rBeliefs; ctx.focus = null; ctx.guideWeight = 0.85;
+    let sol = cellDFSRestarts(P, ctx.best.slice(), Math.min(lcEnd, P.work + (lcEnd - P.work) * 0.55), ctx);
+    if (!sol && P.work < lcEnd) sol = cellDFS(P, grid, Math.min(lcEnd, P.work + (lcEnd - P.work) * 0.6), ctx, 150000);
+    if (!sol && P.work < lcEnd && ctx.best && ctx.bestU <= 60) sol = cellDFS(P, ctx.best.slice(), lcEnd, ctx, 200000);
+    ctx.guide = null; ctx.guideWeight = 0.4;
+    if (sol) return { grid: sol, solved: true, work: P.work, P, bestU: 0, nodes: ctx.nodes, E: 0 };
+    if (P.work < lcEnd && lsBest && lsBest.E <= 12) {
+      const fdA = flipDFS(lsBest.grid.slice(), Math.min(lcEnd, P.work + (lcEnd - P.work) * 0.4));
+      if (fdA) return { grid: fdA, solved: true, work: P.work, P, bestU: 0, nodes: ctx.nodes, E: 0 };
+    }
+    // Complete the near-solved CDCL grid by belief sign: a different basin
+    // than the LS best for the completion-space closers.
+    if (P.work < lcEnd && ctx.best) {
+      const A2 = ctx.best.slice();
+      for (let i = 0; i < P.N; i++) if (!A2[i]) A2[i] = rBeliefs[i] >= 0 ? 1 : 2;
+      let e2 = 0; for (let li = 0; li < P.nLines; li++) e2 += lineCostOf(P, A2, grid, li);
+      if (e2 <= 30) {
+        const fd = flipDFS(A2, Math.min(lcEnd, P.work + (lcEnd - P.work) * 0.45));
+        if (fd) return { grid: fd, solved: true, work: P.work, P, bestU: 0, nodes: ctx.nodes, E: 0 };
+        const rd = repairDFS(A2, Math.min(lcEnd, P.work + (lcEnd - P.work) * 0.5));
+        if (rd) return { grid: rd, solved: true, work: P.work, P, bestU: 0, nodes: ctx.nodes, E: 0 };
+        const wr2 = wallRepair(A2, Math.min(lcEnd, P.work + (lcEnd - P.work) * 0.5));
+        if (wr2) return { grid: wr2, solved: true, work: P.work, P, bestU: 0, nodes: ctx.nodes, E: 0 };
+        const bel2 = new Float64Array(P.N);
+        for (let i = 0; i < P.N; i++) bel2[i] = (A2[i] === 1 ? 3 : -3) + rBeliefs[i] * 0.05;
+        const lc2 = lsComplete(P, grid, bel2, lcEnd, 24680 + variant * 1000003);
+        if (lc2.E === 0 && P.verify(lc2.grid)) return { grid: lc2.grid, solved: true, work: P.work, P, bestU: 0, nodes: ctx.nodes, E: 0 };
+        if (lc2.E < lsBest.E) lsBest = lc2;
+      }
+    }
+  }
+  // Early completion-style LS with a real slice (was starved at the end in v2)
+  if (P.work < budget && lsBest && lsBest.E <= 28) {
+    const lc0 = lsComplete(P, grid, rBeliefs, Math.min(lcEnd, P.work + Math.min((lcEnd - P.work) * 0.55, 75_000_000)), 5150 + variant * 1000003);
+    if (lc0.E === 0 && P.verify(lc0.grid)) return { grid: lc0.grid, solved: true, work: P.work, P, bestU: 0, nodes: ctx.nodes, E: 0 };
+    lsBests.push(lc0);
+    if (lc0.E < lsBest.E) lsBest = lc0;
+    if (lc0.E <= 24) {
+      const A2 = lc0.grid.slice();
+      const fd0 = flipDFS(A2, Math.min(lcEnd, P.work + Math.min((lcEnd - P.work) * 0.4, 65_000_000)));
+      if (fd0) return { grid: fd0, solved: true, work: P.work, P, bestU: 0, nodes: ctx.nodes, E: 0 };
+      const rd0 = repairDFS(A2, Math.min(lcEnd, P.work + Math.min((lcEnd - P.work) * 0.35, 50_000_000)));
+      if (rd0) return { grid: rd0, solved: true, work: P.work, P, bestU: 0, nodes: ctx.nodes, E: 0 };
+      const rr0 = regionRepair(A2, Math.min(lcEnd, P.work + Math.min((lcEnd - P.work) * 0.35, 55_000_000)));
+      if (rr0) return { grid: rr0, solved: true, work: P.work, P, bestU: 0, nodes: ctx.nodes, E: 0 };
+      const ac0 = astarComplete(A2, Math.min(lcEnd, P.work + Math.min((lcEnd - P.work) * 0.2, 25_000_000)));
+      if (ac0) return { grid: ac0, solved: true, work: P.work, P, bestU: 0, nodes: ctx.nodes, E: 0 };
+      const cs0 = completionSearch(A2, Math.min(lcEnd, P.work + Math.min((lcEnd - P.work) * 0.15, 15_000_000)));
+      if (cs0) return { grid: cs0, solved: true, work: P.work, P, bestU: 0, nodes: ctx.nodes, E: 0 };
+      const rd0b = repairDFS(A2, Math.min(lcEnd, P.work + Math.min((lcEnd - P.work) * 0.4, 55_000_000)));
+      if (rd0b) return { grid: rd0b, solved: true, work: P.work, P, bestU: 0, nodes: ctx.nodes, E: 0 };
+    }
+  }
   if (P.work < budget) {
-    const s2 = lsRound(777001, 0.22, altBeliefs, 1.45);
+    const s2 = lsRound(777001, 0.30, altBeliefs, 1.45, ls2End);
     if (s2) return { grid: s2, solved: true, work: P.work, P, bestU: 0, nodes: ctx.nodes, E: 0 };
   }
   if (P.work < budget && lsBest) {
@@ -1644,9 +2917,9 @@ function solvePuzzle(p, budget, variant = 0) {
     const unfixCount = lsBest.E > 24 ? 45 : lsBest.E > 12 ? 32 : 22;
     const free = new Uint8Array(P.N);
     const prov = new Int32Array(P.N);
-    const lnsBudget = Math.min(budget, P.work + (budget - P.work) * 0.45);
+    const lnsBudget = Math.min(budget, P.work + Math.min((budget - P.work) * 0.4, 75_000_000));
     let lnsSolved = null;
-    for (let iter = 0; iter < 26 && P.work < lnsBudget; iter++) {
+    for (let iter = 0; iter < 40 && P.work < lnsBudget; iter++) {
       const g = grid.slice();
       const seeds = new Set();
       prov.fill(-1);
@@ -1688,7 +2961,7 @@ function solvePuzzle(p, budget, variant = 0) {
     if (lnsSolved) return { grid: lnsSolved, solved: true, work: P.work, P, bestU: 0, nodes: ctx.nodes };
     }
   if (P.work < budget) {
-    const sol = bpDecimate(P, grid, Math.min(budget, P.work + (budget - P.work) * 0.4), ctx);
+    const sol = bpDecimate(P, grid, Math.min(budget, P.work + Math.min((budget - P.work) * 0.4, 110_000_000)), ctx);
     if (sol) return { grid: sol, solved: true, work: P.work, P, bestU: 0, nodes: ctx.nodes, E: 0 };
     }
   if (P.work < budget) {
@@ -1702,12 +2975,26 @@ function solvePuzzle(p, budget, variant = 0) {
     if (lc.E < lsBest.E) lsBest = lc;
     if (lc.E <= 24) {
       const A2 = lc.grid.slice();
-      const pf = pairFlip(A2, Math.min(budget, P.work + (budget - P.work) * 0.08));
+      const pf = pairFlip(A2, Math.min(budget, P.work + Math.min((budget - P.work) * 0.08, 8_000_000)));
       if (pf) return { grid: pf, solved: true, work: P.work, P, bestU: 0, nodes: ctx.nodes, E: 0 };
-      const cs = completionSearch(A2, Math.min(budget, P.work + (budget - P.work) * 0.3));
+      const cs = completionSearch(A2, Math.min(budget, P.work + Math.min((budget - P.work) * 0.3, 40_000_000)));
       if (cs) return { grid: cs, solved: true, work: P.work, P, bestU: 0, nodes: ctx.nodes, E: 0 };
-      const rd = repairDFS(A2, Math.min(budget, P.work + (budget - P.work) * 0.4));
+      const rd = repairDFS(A2, Math.min(budget, P.work + Math.min((budget - P.work) * 0.4, 55_000_000)));
       if (rd) return { grid: rd, solved: true, work: P.work, P, bestU: 0, nodes: ctx.nodes, E: 0 };
+    }
+  }
+  // Extra diverse LS rounds while budget remains
+  {
+    const extraSeeds = [20260707, 987123, 555001, 777777];
+    const extraBels = [alt2Beliefs, beliefs, reinfBeliefs, rBeliefs];
+    const extraTemps = [1.1, 0.85, 1.6, 0.6];
+    for (let ei = 0; ei < extraSeeds.length && P.work < budget * 0.9; ei++) {
+      const sx = lsRound(extraSeeds[ei], 0.14, extraBels[ei], extraTemps[ei]);
+      if (sx) return { grid: sx, solved: true, work: P.work, P, bestU: 0, nodes: ctx.nodes, E: 0 };
+      if (P.work < budget * 0.9 && lsBest) {
+        const sfx = focusDFS(grid, lsBest.grid, Math.min(budget, P.work + Math.min((budget - P.work) * 0.3, 50_000_000)));
+        if (sfx) return { grid: sfx, solved: true, work: P.work, P, bestU: 0, nodes: ctx.nodes, E: 0 };
+      }
     }
   }
   if (P.work < budget && lsBest) {
@@ -1731,7 +3018,7 @@ function solvePuzzle(p, budget, variant = 0) {
 }
 
 // ---------- main ----------
-const TOTAL_BUDGET = 980_000_000;
+const TOTAL_BUDGET = 1_450_000_000;
 function main() {
   const ids = readdirSync(IN).sort().filter(id => { try { return existsSync(join(IN, id, 'puzzle.txt')); } catch { return false; } });
   const puzzles = ids.map(id => ({ id, p: parsePuzzle(readFileSync(join(IN, id, 'puzzle.txt'), 'utf8')) }));
@@ -1744,8 +3031,8 @@ function main() {
     catch (e) { res = { grid: new Int8Array(q.p.W * q.p.H), solved: false, work: share, bestU: -1, nodes: 0 }; }
     return res;
   };
-  // Pass 1: 55% of the budget by weight, roll-forward.
-  let remaining = TOTAL_BUDGET * 0.55;
+  // Pass 1: 48% of the budget by weight, roll-forward.
+  let remaining = TOTAL_BUDGET * 0.48;
   for (const idx of order) {
     const q = puzzles[idx];
     const pending = puzzles.filter(x => !results.has(x.id));
@@ -1763,14 +3050,55 @@ function main() {
   const closeness = (q) => { const r = results.get(q.id); return (r.E !== undefined && r.E !== null && r.E < 1e8) ? r.E : (r.bestU ?? 1e9) / 20; };
   const unsolved = order.map(i => puzzles[i]).filter(q => !results.get(q.id).solved)
     .sort((a, b) => closeness(a) - closeness(b) || (b.p.W * b.p.H) - (a.p.W * a.p.H));
+  const eOf = (r) => (r.E !== undefined && r.E !== null && r.E < 1e8) ? r.E : (r.bestU ?? 1e9) / 20;
   if (unsolved.length && pool > 5_000_000) {
     for (const q of unsolved) {
       if (pool <= 0) break;
-      const share = Math.max(25_000_000, pool * 0.55);
+      const share = Math.max(30_000_000, pool * 0.5);
       const res = runOne(q, share, q.p.W * q.p.H > 2600 ? 1 : 0);
       pool -= Math.min(share, res.work ?? share);
       const prev = results.get(q.id);
-      const eOf = (r) => (r.E !== undefined && r.E !== null && r.E < 1e8) ? r.E : (r.bestU ?? 1e9) / 20;
+      if (res.solved || eOf(res) < eOf(prev)) results.set(q.id, res);
+    }
+  }
+  // Pass 4 will follow pass 3 below.
+  // Pass 3: any pool left goes to still-unsolved puzzles with a third variant.
+  const unsolved3 = order.map(i => puzzles[i]).filter(q => !results.get(q.id).solved)
+    .sort((a, b) => closeness(a) - closeness(b) || (b.p.W * b.p.H) - (a.p.W * a.p.H));
+  if (unsolved3.length && pool > 20_000_000) {
+    for (const q of unsolved3) {
+      if (pool <= 0) break;
+      const share = Math.max(30_000_000, pool * 0.55);
+      const res = runOne(q, share, q.p.W * q.p.H > 2600 ? 2 : 1);
+      pool -= Math.min(share, res.work ?? share);
+      const prev = results.get(q.id);
+      if (res.solved || eOf(res) < eOf(prev)) results.set(q.id, res);
+    }
+  }
+  // Pass 4: final pool to still-unsolved puzzles with a fourth variant.
+  const unsolved4 = order.map(i => puzzles[i]).filter(q => !results.get(q.id).solved)
+    .sort((a, b) => closeness(a) - closeness(b) || (b.p.W * b.p.H) - (a.p.W * a.p.H));
+  if (unsolved4.length && pool > 20_000_000) {
+    for (const q of unsolved4) {
+      if (pool <= 0) break;
+      const share = Math.max(30_000_000, pool * 0.7);
+      const res = runOne(q, share, q.p.W * q.p.H > 2600 ? 3 : 2);
+      pool -= Math.min(share, res.work ?? share);
+      const prev = results.get(q.id);
+      if (res.solved || eOf(res) < eOf(prev)) results.set(q.id, res);
+    }
+  }
+  // Passes 5-6: spend the remaining pool on still-unsolved puzzles.
+  for (const [passVariant, frac] of [[1, 0.85], [4, 1.0]]) {
+    const uns = order.map(i => puzzles[i]).filter(q => !results.get(q.id).solved)
+      .sort((a, b) => closeness(a) - closeness(b) || (b.p.W * b.p.H) - (a.p.W * a.p.H));
+    if (!uns.length || pool <= 20_000_000) break;
+    for (const q of uns) {
+      if (pool <= 0) break;
+      const share = Math.max(30_000_000, pool * frac);
+      const res = runOne(q, share, q.p.W * q.p.H > 2600 ? passVariant : 0);
+      pool -= Math.min(share, res.work ?? share);
+      const prev = results.get(q.id);
       if (res.solved || eOf(res) < eOf(prev)) results.set(q.id, res);
     }
   }
